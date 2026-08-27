@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/
+.env
+plugin-downloads/
+releases/
+grim.db
+grim.db-shm
+grim.db-wal
+update-manifest.json
