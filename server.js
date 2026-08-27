@@ -316,24 +316,35 @@ app.post('/api/register', authLimiter, async (req, res) => {
   res.json({ token });
 });
 
+// Shared password-auth core for /api/login and /api/web-login: lockout check,
+// user lookup, bcrypt compare, and login_fails bookkeeping. `email &&` guards
+// stay even though web-login always passes a truthy email (checked by its own
+// caller) — /api/login doesn't require one up front, so this has to tolerate
+// an empty email without touching the login_fails table for it.
+async function authenticateByEmail(email, password) {
+  if (email && loginLocked(email)) return { error: 'locked' };
+  const user = db.getUserByEmail(email);
+  if (!user || !(await bcrypt.compare(password, user.password))) {
+    if (email) noteLoginFail(email);
+    return { error: 'invalid' };
+  }
+  clearLoginFail(email);
+  return { user };
+}
+
 app.post('/api/login', authLimiter, async (req, res) => {
   const { password, hwid } = req.body;
   const email = normEmail(req.body.email);
   if (tooLong(email, 254) || tooLong(password, 200) || tooLong(hwid, 256))
     return res.status(400).json({ error: 'Field too long' });
-  if (email && loginLocked(email))
-    return res.status(429).json({ error: 'Too many failed attempts, try later' });
-  const user = db.getUserByEmail(email);
-  if (!user || !(await bcrypt.compare(password, user.password))) {
-    if (email) noteLoginFail(email);
-    return res.status(400).json({ error: 'Wrong data' });
-  }
-  if (user.hwid !== hwid) {
+  const auth = await authenticateByEmail(email, password);
+  if (auth.error === 'locked') return res.status(429).json({ error: 'Too many failed attempts, try later' });
+  if (auth.error === 'invalid') return res.status(400).json({ error: 'Wrong data' });
+  if (auth.user.hwid !== hwid) {
     if (email) noteLoginFail(email);
     return res.status(403).json({ error: 'Hardware mismatch' });
   }
-  clearLoginFail(email);
-  const token = jwt.sign({ email, hwid, tv: user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
+  const token = jwt.sign({ email, hwid, tv: auth.user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
   res.json({ token });
 });
 
@@ -348,15 +359,10 @@ app.post('/api/web-login', authLimiter, async (req, res) => {
   if (!email || !password) return res.status(400).json({ error: 'Missing fields' });
   if (tooLong(email, 254) || tooLong(password, 200))
     return res.status(400).json({ error: 'Field too long' });
-  if (loginLocked(email))
-    return res.status(429).json({ error: 'Too many failed attempts, try later' });
-  const user = db.getUserByEmail(email);
-  if (!user || !(await bcrypt.compare(password, user.password))) {
-    noteLoginFail(email);
-    return res.status(400).json({ error: 'Wrong data' });
-  }
-  clearLoginFail(email);
-  const token = jwt.sign({ email, scope: 'web', tv: user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
+  const auth = await authenticateByEmail(email, password);
+  if (auth.error === 'locked') return res.status(429).json({ error: 'Too many failed attempts, try later' });
+  if (auth.error === 'invalid') return res.status(400).json({ error: 'Wrong data' });
+  const token = jwt.sign({ email, scope: 'web', tv: auth.user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
   res.json({ token });
 });
 
