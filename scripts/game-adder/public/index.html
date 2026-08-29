@@ -118,7 +118,7 @@
   <div id="deployBox">
     <h3>Задеплоить на VPS</h3>
     <div class="row">
-      <input type="password" id="passphrase" placeholder="SSH-пароль" />
+      <input type="password" id="passphrase" placeholder="Passphrase от SSH-ключа" />
       <button class="primary" id="deployBtn">Задеплоить</button>
     </div>
     <label class="note" style="display:flex;align-items:center;gap:6px;margin-top:8px">
@@ -242,8 +242,8 @@ function refreshPassphraseStatus() {
   return fetch('/api/deploy-config').then((r) => r.json()).then((cfg) => {
     passphraseSaved = cfg.passphraseSaved;
     passphraseStatus.textContent = passphraseSaved
-      ? 'Пароль сохранён на этой машине — поле можно оставить пустым.'
-      : 'Пароль пока не сохранён — введи его, отметь «Запомнить», и в следующий раз вводить не придётся (в том числе для автодеплоя ниже).';
+      ? 'Passphrase сохранён на этой машине — поле можно оставить пустым.'
+      : 'Passphrase пока не сохранён — введи его, отметь «Запомнить», и в следующий раз вводить не придётся (в том числе для автодеплоя ниже).';
   });
 }
 refreshPassphraseStatus();
@@ -288,7 +288,7 @@ document.getElementById('commitBtn').addEventListener('click', async () => {
     const success = await doDeploy(null, false);
     status2.textContent = status2.textContent.replace(' — деплою автоматически...', success ? ' — задеплоено.' : ' — деплой не удался, смотри лог ниже.');
   } else if (autoDeploy) {
-    status2.textContent += ' — для автодеплоя сначала сохрани пароль ниже (один раз).';
+    status2.textContent += ' — для автодеплоя сначала сохрани passphrase ниже (один раз).';
   }
 });
 
