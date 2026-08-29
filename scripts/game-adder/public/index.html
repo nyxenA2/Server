@@ -115,9 +115,13 @@
   <div id="deployBox">
     <h3>Задеплоить на VPS</h3>
     <div class="row">
-      <input type="password" id="passphrase" placeholder="SSH-пароль (не сохраняется)" />
+      <input type="password" id="passphrase" placeholder="SSH-пароль" />
       <button class="primary" id="deployBtn">Задеплоить</button>
     </div>
+    <label class="note" style="display:flex;align-items:center;gap:6px;margin-top:8px">
+      <input type="checkbox" id="rememberCheck" /> Запомнить на этой машине (DPAPI, вне репозитория)
+    </label>
+    <div id="passphraseStatus" class="note" style="margin-top:4px"></div>
     <div id="deployLog"></div>
   </div>
 </main>
@@ -250,15 +254,26 @@ document.getElementById('commitBtn').addEventListener('click', async () => {
   if (ok > 0) deployBox.style.display = 'block';
 });
 
+const passphraseStatus = document.getElementById('passphraseStatus');
+fetch('/api/deploy-config').then((r) => r.json()).then(({ passphraseSaved }) => {
+  passphraseStatus.textContent = passphraseSaved
+    ? 'Пароль сохранён на этой машине — поле можно оставить пустым.'
+    : 'Пароль пока не сохранён — введи его, отметь «Запомнить», и в следующий раз вводить не придётся.';
+});
+
 document.getElementById('deployBtn').addEventListener('click', async () => {
   const passphrase = document.getElementById('passphrase').value;
+  const remember = document.getElementById('rememberCheck').checked;
   const log = document.getElementById('deployLog');
-  if (!passphrase) { log.textContent = 'Введи пароль от SSH-ключа'; return; }
   log.textContent = 'Деплою...';
-  const resp = await fetch('/api/deploy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ passphrase }) });
+  const resp = await fetch('/api/deploy', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passphrase: passphrase || undefined, remember }),
+  });
   const data = await resp.json();
-  log.textContent = (data.log || []).join('\n');
+  log.textContent = (data.log || [data.error]).join('\n');
   document.getElementById('passphrase').value = '';
+  if (remember) passphraseStatus.textContent = 'Пароль сохранён на этой машине — поле можно оставить пустым.';
 });
 
 function escapeHtml(s) {

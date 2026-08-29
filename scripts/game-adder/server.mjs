@@ -10,8 +10,9 @@
 // extracted files server-side keyed by a token → the human edits
 // name/category/online per game in a table → /api/commit writes them all
 // into games.js + stages the files → /api/deploy (optional, needs the VPS
-// key's passphrase, typed into the page, used once, never written to disk)
-// scp's everything up and hits /api/admin/reload-games — no pm2 restart.
+// key's passphrase — typed once and optionally remembered, see
+// lib/vpsSecret.mjs for where/how) scp's everything up and hits
+// /api/admin/reload-games — no pm2 restart.
 
 import express from 'express';
 import { execFileSync, spawn } from 'node:child_process';
@@ -24,10 +25,22 @@ import {
   insertGameEntry, stageFiles, cleanupExtractDir, CATEGORY_ARRAY,
   STORAGE_LUA_DIR, STORAGE_MANIFEST_DIR, GAMES_PATH,
 } from '../lib/gameZip.mjs';
+import { hasSavedPassphrase, savePassphrase, loadPassphrase } from './lib/vpsSecret.mjs';
 
 const PORT = 5757;
 const VPS_HOST = 'root@<VPS_IP>';
 const VPS_DIR = '/root/nova-server';
+const ENV_PATH = join(import.meta.dirname, '..', '..', '.env');
+
+function readEnv() {
+  const env = {};
+  if (!existsSync(ENV_PATH)) return env;
+  for (const line of readFileSync(ENV_PATH, 'utf8').split('\n')) {
+    const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+    if (m) env[m[1]] = m[2].trim();
+  }
+  return env;
+}
 
 const app = express();
 app.use(express.json({ limit: '100mb' })); // zips travel as base64 in JSON — see rationale below
@@ -122,9 +135,16 @@ app.post('/api/discard', (req, res) => {
   res.json({ success: true });
 });
 
+/// Whether a passphrase is already remembered — never the value itself.
+app.get('/api/deploy-config', (_req, res) => {
+  res.json({ passphraseSaved: hasSavedPassphrase() });
+});
+
 app.post('/api/deploy', async (req, res) => {
-  const { passphrase } = req.body || {};
-  if (!passphrase) return res.status(400).json({ error: 'SSH passphrase required' });
+  const { remember } = req.body || {};
+  const passphrase = req.body?.passphrase || loadPassphrase();
+  if (!passphrase) return res.status(400).json({ error: 'SSH passphrase required (none typed and none saved)' });
+  if (req.body?.passphrase && remember) savePassphrase(req.body.passphrase);
 
   const log = [];
   const scratch = mkdtempSync(join(tmpdir(), 'nova-game-adder-deploy-'));
