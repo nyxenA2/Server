@@ -108,24 +108,31 @@ app.post('/api/commit', (req, res) => {
         throw new Error(`depot collision with "${collisions[0].ownerName}" — resend with force to add anyway`);
       }
 
-      const entry = { id: parsed.appId, name: g.name.trim(), category: g.category, online: !!g.online };
-      if (parsed.depots.length > 0) entry.depots = parsed.depots;
-      insertGameEntry(g.category, entry);
-      stageFiles(parsed.extractDir, parsed.luaFile, parsed.manifestFiles);
-
+      // Extract the archive (if any) before writing the games.js entry —
+      // "online" must reflect whether addon content actually landed, not
+      // just the checkbox (the dropzone shows for exclusive games even with
+      // Online unchecked, so the checkbox alone isn't the source of truth;
+      // the Дополнение button on the client only renders when online=true).
       let archiveError = null;
+      let contentExtracted = false;
       if (g.onlineArchive?.base64) {
         const ext = g.onlineArchive.filename?.toLowerCase().endsWith('.rar') ? '.rar' : '.zip';
         const tmpArchive = join(tmpdir(), `nova-game-adder-online-${randomUUID()}${ext}`);
         try {
           writeFileSync(tmpArchive, Buffer.from(g.onlineArchive.base64, 'base64'));
           extractOnlineContent(tmpArchive, parsed.appId, g.category);
+          contentExtracted = true;
         } catch (e) {
           archiveError = e.message;
         } finally {
           rmSync(tmpArchive, { force: true });
         }
       }
+
+      const entry = { id: parsed.appId, name: g.name.trim(), category: g.category, online: !!g.online || contentExtracted };
+      if (parsed.depots.length > 0) entry.depots = parsed.depots;
+      insertGameEntry(g.category, entry);
+      stageFiles(parsed.extractDir, parsed.luaFile, parsed.manifestFiles);
 
       results.push({ token: g.token, success: true, entry, archiveError });
     } catch (e) {

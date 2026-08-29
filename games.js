@@ -183,7 +183,7 @@ const exclusiveGames = [
   {"id":"2517220","name":"ENTITY: THE BLACK DAY","category":"exclusive","online":false,"depots":[{"id":"2517221","manifest":"1588215694435031112"}]},
   {"id":"3017860","name":"DOOM: The Dark Ages","category":"exclusive","online":true,"depots":[{"id":"3017862","manifest":"2294956030765668938"},{"id":"3017863","manifest":"399781073792192298"},{"id":"3017864","manifest":"5126423772771951062"},{"id":"3017867","manifest":"873442200902637512"},{"id":"3017868","manifest":"1775352278196208271"},{"id":"3017866","manifest":"9217731964535062300"},{"id":"3017865","manifest":"9108580810918908470"}]},
   {"id":"2373990","name":"Solo Leveling: ARISE OVERDRIVE","category":"exclusive","online":true,"depots":[{"id":"2373991","manifest":"1716494686405814927"}]},
-  {"id":"2369390","name":"Far Cry® 6","category":"exclusive","online":false,"depots":[{"id":"1716751","manifest":"768541678728958832"},{"id":"2369391","manifest":"5783041166523199015"},{"id":"2369392","manifest":"8390405336387105870"},{"id":"2432590","manifest":"7910386811588276346"}]}
+  {"id":"2369390","name":"Far Cry® 6","category":"exclusive","online":true,"depots":[{"id":"1716751","manifest":"768541678728958832"},{"id":"2369391","manifest":"5783041166523199015"},{"id":"2369392","manifest":"8390405336387105870"},{"id":"2432590","manifest":"7910386811588276346"}]}
 ];
 
 module.exports = { standardGames, uniqueGames, adultGames, exclusiveGames };
