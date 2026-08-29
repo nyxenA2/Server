@@ -1142,8 +1142,12 @@ app.get('/api/online-files/:appId', (req, res) => {
     return res.status(403).json({ error: 'Insufficient tier for this game' });
   // Same root the static handler serves from (STORAGE_DIR), not a hardcoded
   // ./storage — in prod those are different directories, so this used to
-  // report "no online files" for every game.
-  const onlineDir = path.join(storagePath, 'Online', appId);
+  // report "no online files" for every game. Exclusive-tier addon files
+  // live under storage/exclusive/, not storage/Online/ — see
+  // rewriteOnlineUrlForExclusive's comment for why the split exists.
+  const onlineDir = EXCLUSIVE_IDS.has(String(appId))
+    ? path.join(storagePath, 'exclusive', appId)
+    : path.join(storagePath, 'Online', appId);
   if (!fs.existsSync(onlineDir))
     return res.status(404).json({ error: 'No online files for this game' });
   function collectFiles(dir, baseDir) {
@@ -1239,6 +1243,20 @@ function fileBelongsToApp(p, appId, kinds) {
   return String(owner) === String(appId);
 }
 
+// Exclusive-tier "Дополнение" addon files live in storage/exclusive/<appId>/
+// now, not storage/Online/<appId>/ (moved so MAX-only addon content isn't
+// mixed in with the regular online-fix files other tiers get) — the client
+// still requests /storage/Online/<appId>/... unchanged (steam_engine.rs's
+// install_online_files hardcodes that URL), so this rewrites the path
+// express.static resolves against, after fileGate has already authorized
+// the request. Only touches exclusive appIds; everything else keeps
+// serving from Online/ exactly as before.
+function rewriteOnlineUrlForExclusive(req, isOnline, appId) {
+  if (isOnline && EXCLUSIVE_IDS.has(String(appId))) {
+    req.url = req.url.replace(/^\/online\//i, '/exclusive/');
+  }
+}
+
 function fileGate(req, res, next) {
   const p = normalizedPath(req);
   if (p === null) return res.status(400).json({ error: 'Malformed path' });
@@ -1292,6 +1310,7 @@ function fileGate(req, res, next) {
     // user's single-use token and forced them to re-request one.
     db.markDownloadTokenUsed(nonce, Date.now() + 10 * 60 * 1000);
 
+    rewriteOnlineUrlForExclusive(req, isOnline, appId);
     return next();
   }
 
@@ -1305,6 +1324,7 @@ function fileGate(req, res, next) {
     return res.status(403).json({ error: 'Unknown file' });
   if (!userCanDownloadApp(user, appId))
     return res.status(403).json({ error: 'Insufficient tier for this game' });
+  rewriteOnlineUrlForExclusive(req, isOnline, appId);
   return next();
 }
 
