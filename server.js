@@ -12,7 +12,10 @@ const jwt        = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
 const nacl       = require('tweetnacl');
 const db = require('./db');
-const { standardGames, uniqueGames, adultGames, exclusiveGames } = require('./games');
+// Populated by reloadGameData() below (called once at startup, and again by
+// /api/admin/reload-games) — `let`, not `const`, specifically so a game
+// added via scripts/add-game.mjs shows up without a full pm2 restart.
+let standardGames, uniqueGames, adultGames, exclusiveGames;
 
 const PORT       = process.env.PORT || 3000;
 
@@ -168,9 +171,7 @@ const TIER_LIMITS = { FREE: 1, VIP: 2, PRO: 3, MAX: 5, STAFF: 999 };
 const TIER_RANK   = { FREE: 0, VIP: 1, PRO: 2, MAX: 3, STAFF: 99 };
 
 const idsOf = (arr) => new Set((arr || []).map(g => String(g.id)));
-const UNIQUE_IDS    = idsOf(uniqueGames);
-const ADULT_IDS      = idsOf(adultGames);
-const EXCLUSIVE_IDS  = idsOf(exclusiveGames);
+let UNIQUE_IDS, ADULT_IDS, EXCLUSIVE_IDS;
 
 function minRankForApp(appId) {
   const id = String(appId);
@@ -697,7 +698,7 @@ const RENTAL_PRICES = {
   unique:    { 14: 169, 30: 250 },
   exclusive: { 14: 209, 30: 320 },
 };
-const RENTAL_GAMES = { adult: adultGames, unique: uniqueGames, exclusive: exclusiveGames };
+let RENTAL_GAMES;
 const RENTAL_MS = 24 * 60 * 60 * 1000;
 
 app.post('/api/rent-game', authLimiter, (req, res) => {
@@ -885,6 +886,28 @@ app.post('/api/admin/set-promoter', adminLimiter, (req, res) => {
   db.saveUser({ ...user, is_promoter: is_promoter ? 1 : 0 });
   console.log(`[ADMIN] ${user.email} is_promoter → ${!!is_promoter}`);
   res.json({ success: true, email: user.email, is_promoter: !!is_promoter });
+});
+
+// Re-reads games.js (and rebuilds DEPOT_OWNER/KNOWN_APP_IDS/etc from it) into
+// the running process without a pm2 restart — scripts/add-game.mjs edits
+// games.js locally, this is the other half: scp it up, hit this, done. The
+// actual game files (storage/lua, storage/manifests) still need scp'ing
+// separately — this only reloads the metadata that points at them.
+app.post('/api/admin/reload-games', adminLimiter, (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    reloadGameData();
+  } catch (e) {
+    return res.status(500).json({ error: `Failed to reload games.js: ${e.message}` });
+  }
+  const counts = {
+    standard: standardGames.length,
+    unique: uniqueGames.length,
+    adult: adultGames.length,
+    exclusive: exclusiveGames.length,
+  };
+  console.log(`[ADMIN] games.js reloaded —`, counts);
+  res.json({ success: true, counts });
 });
 
 // Shared shape for every Discord-bot-facing account payload (/lookup,
@@ -1155,17 +1178,7 @@ const storagePath   = process.env.STORAGE_DIR || path.join(__dirname, 'storage')
 // A Set, not a single appId: some depots (e.g. shared Rockstar depots) are
 // legitimately reused across multiple games' listings — a plain last-write-wins
 // map would silently deny access to whichever game got overwritten.
-const DEPOT_OWNER = (() => {
-  const map = new Map();
-  for (const g of [...standardGames, ...uniqueGames, ...adultGames, ...exclusiveGames]) {
-    for (const d of g.depots || []) {
-      const id = String(d.id);
-      if (!map.has(id)) map.set(id, new Set());
-      map.get(id).add(String(g.id));
-    }
-  }
-  return map;
-})();
+let DEPOT_OWNER;
 
 /**
  * Normalizes the request path the same way express.static/send will before it
@@ -1377,9 +1390,31 @@ app.get('/updater/:target/:arch/:currentVersion', (req, res) => {
 // attacker could walk millions of appIds and grow steamDescCache (and the
 // steam_desc_cache table) without limit.
 const STEAM_DESC_CACHE_MAX = 20000;
-const KNOWN_APP_IDS = new Set(
-  [...standardGames, ...uniqueGames, ...adultGames, ...exclusiveGames].map(g => String(g.id))
-);
+let KNOWN_APP_IDS;
+
+// Recomputes every derived structure above from games.js — called once at
+// startup and again by /api/admin/reload-games, so scripts/add-game.mjs's
+// edits show up without a pm2 restart (games.js is otherwise require()'d
+// once and cached like any other module).
+function reloadGameData() {
+  delete require.cache[require.resolve('./games')];
+  ({ standardGames, uniqueGames, adultGames, exclusiveGames } = require('./games'));
+  UNIQUE_IDS = idsOf(uniqueGames);
+  ADULT_IDS = idsOf(adultGames);
+  EXCLUSIVE_IDS = idsOf(exclusiveGames);
+  RENTAL_GAMES = { adult: adultGames, unique: uniqueGames, exclusive: exclusiveGames };
+  const depotOwner = new Map();
+  for (const g of [...standardGames, ...uniqueGames, ...adultGames, ...exclusiveGames]) {
+    for (const d of g.depots || []) {
+      const id = String(d.id);
+      if (!depotOwner.has(id)) depotOwner.set(id, new Set());
+      depotOwner.get(id).add(String(g.id));
+    }
+  }
+  DEPOT_OWNER = depotOwner;
+  KNOWN_APP_IDS = new Set([...standardGames, ...uniqueGames, ...adultGames, ...exclusiveGames].map(g => String(g.id)));
+}
+reloadGameData();
 
 app.get('/api/steam-desc/:appId', async (req, res) => {
 
