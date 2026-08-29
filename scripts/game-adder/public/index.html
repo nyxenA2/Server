@@ -109,6 +109,9 @@
 
   <div class="actions" id="actions" style="display:none">
     <button class="primary" id="commitBtn">Добавить всё в games.js</button>
+    <label class="note" style="display:flex;align-items:center;gap:6px">
+      <input type="checkbox" id="autoDeployCheck" checked /> Деплоить сразу после добавления
+    </label>
     <span id="status2" class="note"></span>
   </div>
 
@@ -233,6 +236,31 @@ function addRow(r) {
   });
 }
 
+let passphraseSaved = false;
+const passphraseStatus = document.getElementById('passphraseStatus');
+function refreshPassphraseStatus() {
+  return fetch('/api/deploy-config').then((r) => r.json()).then((cfg) => {
+    passphraseSaved = cfg.passphraseSaved;
+    passphraseStatus.textContent = passphraseSaved
+      ? 'Пароль сохранён на этой машине — поле можно оставить пустым.'
+      : 'Пароль пока не сохранён — введи его, отметь «Запомнить», и в следующий раз вводить не придётся (в том числе для автодеплоя ниже).';
+  });
+}
+refreshPassphraseStatus();
+
+async function doDeploy(passphrase, remember) {
+  const log = document.getElementById('deployLog');
+  log.textContent = 'Деплою...';
+  const resp = await fetch('/api/deploy', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passphrase: passphrase || undefined, remember }),
+  });
+  const data = await resp.json();
+  log.textContent = (data.log || [data.error]).join('\n');
+  if (remember) refreshPassphraseStatus();
+  return data.success === true;
+}
+
 document.getElementById('commitBtn').addEventListener('click', async () => {
   const games = rows
     .filter((r) => r.include.checked)
@@ -251,29 +279,24 @@ document.getElementById('commitBtn').addEventListener('click', async () => {
   const ok = results.filter((r) => r.success).length;
   const failed = results.filter((r) => !r.success);
   status2.textContent = `Добавлено: ${ok}/${results.length}` + (failed.length ? ` — ошибки: ${failed.map((f) => f.error).join('; ')}` : '');
-  if (ok > 0) deployBox.style.display = 'block';
-});
+  if (ok === 0) return;
 
-const passphraseStatus = document.getElementById('passphraseStatus');
-fetch('/api/deploy-config').then((r) => r.json()).then(({ passphraseSaved }) => {
-  passphraseStatus.textContent = passphraseSaved
-    ? 'Пароль сохранён на этой машине — поле можно оставить пустым.'
-    : 'Пароль пока не сохранён — введи его, отметь «Запомнить», и в следующий раз вводить не придётся.';
+  deployBox.style.display = 'block';
+  const autoDeploy = document.getElementById('autoDeployCheck').checked;
+  if (autoDeploy && passphraseSaved) {
+    status2.textContent += ' — деплою автоматически...';
+    const success = await doDeploy(null, false);
+    status2.textContent = status2.textContent.replace(' — деплою автоматически...', success ? ' — задеплоено.' : ' — деплой не удался, смотри лог ниже.');
+  } else if (autoDeploy) {
+    status2.textContent += ' — для автодеплоя сначала сохрани пароль ниже (один раз).';
+  }
 });
 
 document.getElementById('deployBtn').addEventListener('click', async () => {
   const passphrase = document.getElementById('passphrase').value;
   const remember = document.getElementById('rememberCheck').checked;
-  const log = document.getElementById('deployLog');
-  log.textContent = 'Деплою...';
-  const resp = await fetch('/api/deploy', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passphrase: passphrase || undefined, remember }),
-  });
-  const data = await resp.json();
-  log.textContent = (data.log || [data.error]).join('\n');
+  await doDeploy(passphrase, remember);
   document.getElementById('passphrase').value = '';
-  if (remember) passphraseStatus.textContent = 'Пароль сохранён на этой машине — поле можно оставить пустым.';
 });
 
 function escapeHtml(s) {
