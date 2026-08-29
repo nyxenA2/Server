@@ -179,7 +179,10 @@ function addRow(r) {
 
   const include = document.createElement('input');
   include.type = 'checkbox';
-  include.checked = !r.dupe;
+  // Dupe or depot collision: leave unchecked so adding either one is a
+  // conscious click, not something that sails through because the row
+  // happened to already be checked.
+  include.checked = !r.dupe && !r.collisions?.length;
 
   const nameInput = document.createElement('input');
   nameInput.type = 'text';
