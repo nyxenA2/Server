@@ -91,7 +91,8 @@ const standardGames = [
   {"id":"3072120","name":"Backrooms Lost Runners","category":"standard","online":false,"depots":[{"id":"3072121","manifest":"6848901854606390279"}]},
   {"id":"1366800","name":"Crosshair X","category":"standard","online":false,"depots":[{"id":"1366801","manifest":"1992097380468775311"}]},
   {"id":"1953520","name":"WRC Generations – The FIA WRC Official Game","category":"standard","online":false,"depots":[{"id":"1953521","manifest":"5461488580969915647"}]},
-  {"id":"3456930","name":"Pure Pool Pro","category":"standard","online":false,"depots":[{"id":"4425630","manifest":"3020839600472155033"},{"id":"4425640","manifest":"5183797755656037924"},{"id":"4425650","manifest":"9153104615385965948"},{"id":"4425661","manifest":"3261116676751705767"},{"id":"3456931","manifest":"4562232782396511239"}]}
+  {"id":"3456930","name":"Pure Pool Pro","category":"standard","online":false,"depots":[{"id":"4425630","manifest":"3020839600472155033"},{"id":"4425640","manifest":"5183797755656037924"},{"id":"4425650","manifest":"9153104615385965948"},{"id":"4425661","manifest":"3261116676751705767"},{"id":"3456931","manifest":"4562232782396511239"}]},
+  {"id":"4001890","name":"How to Fish","category":"standard","online":false,"depots":[{"id":"4001891","manifest":"5701625971253625176"}]}
 ];
 
 const uniqueGames = [
