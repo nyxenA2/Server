@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<title>Game Adder</title>
+<style>
+  :root {
+    --bg: #0b0d12; --surface: #12151c; --surface2: #1a1e28; --border: #262b38;
+    --text: #e6e8ee; --text-dim: #8a8f9e; --primary: #3a7bff; --ok: #34d399;
+    --warn: #f5b94c; --err: #f2596a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font: 13px/1.5 -apple-system, Segoe UI, sans-serif;
+    background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased;
+  }
+  header {
+    padding: 16px 20px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header p { margin: 2px 0 0; color: var(--text-dim); font-size: 11px; }
+  main { padding: 20px; max-width: 1100px; margin: 0 auto; }
+
+  #drop {
+    border: 2px dashed var(--border); border-radius: 12px; padding: 32px;
+    text-align: center; color: var(--text-dim); cursor: pointer; transition: all .15s;
+  }
+  #drop.hover { border-color: var(--primary); background: rgba(58,123,255,.06); color: var(--text); }
+  #drop b { color: var(--text); }
+  #fileInput { display: none; }
+
+  table { width: 100%; border-collapse: collapse; margin-top: 18px; font-size: 12.5px; }
+  th { text-align: left; color: var(--text-dim); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  tr.error td { opacity: .5; }
+  tr.dupe { background: rgba(242,89,106,.06); }
+  tr.collision { background: rgba(245,185,76,.06); }
+
+  input[type=text], select {
+    background: var(--surface2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 5px 8px; font-size: 12.5px; width: 100%;
+  }
+  input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--primary); }
+  .mono { font-family: ui-monospace, Consolas, monospace; color: var(--text-dim); }
+  .badge {
+    display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10.5px;
+    font-weight: 600; text-transform: uppercase; letter-spacing: .03em;
+  }
+  .badge.err { background: rgba(242,89,106,.15); color: var(--err); }
+  .badge.warn { background: rgba(245,185,76,.15); color: var(--warn); }
+  .note { font-size: 10.5px; color: var(--text-dim); margin-top: 2px; }
+
+  .actions { display: flex; gap: 10px; margin-top: 18px; align-items: center; }
+  button {
+    border: none; border-radius: 8px; padding: 9px 16px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; transition: opacity .15s;
+  }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary { background: var(--primary); color: #fff; }
+  button.ghost { background: var(--surface2); color: var(--text); border: 1px solid var(--border); }
+  button:hover:not(:disabled) { opacity: .85; }
+  #status { color: var(--text-dim); font-size: 12px; }
+
+  #deployBox {
+    margin-top: 22px; padding: 16px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; display: none;
+  }
+  #deployBox h3 { margin: 0 0 8px; font-size: 13px; }
+  #deployBox .row { display: flex; gap: 10px; align-items: center; }
+  #deployBox input[type=password] { flex: 1; }
+  #deployLog {
+    margin-top: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px;
+    color: var(--text-dim); white-space: pre-wrap; max-height: 160px; overflow-y: auto;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>Game Adder</h1>
+    <p>Zip-архивы от бота → games.js, пачкой</p>
+  </div>
+  <span id="status"></span>
+</header>
+
+<main>
+  <div id="drop">
+    <div><b>Перетащи сюда .zip файлы</b> или кликни, чтобы выбрать</div>
+    <div class="note">Можно сразу несколько — за раз пачкой</div>
+    <input id="fileInput" type="file" accept=".zip" multiple />
+  </div>
+
+  <table id="table" style="display:none">
+    <thead>
+      <tr>
+        <th style="width:26px"></th>
+        <th>Файл / AppID</th>
+        <th>Название</th>
+        <th style="width:120px">Категория</th>
+        <th style="width:56px">Online</th>
+        <th style="width:70px">Depots</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+
+  <div class="actions" id="actions" style="display:none">
+    <button class="primary" id="commitBtn">Добавить всё в games.js</button>
+    <span id="status2" class="note"></span>
+  </div>
+
+  <div id="deployBox">
+    <h3>Задеплоить на VPS</h3>
+    <div class="row">
+      <input type="password" id="passphrase" placeholder="SSH-пароль (не сохраняется)" />
+      <button class="primary" id="deployBtn">Задеплоить</button>
+    </div>
+    <div id="deployLog"></div>
+  </div>
+</main>
+
+<script>
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('fileInput');
+const table = document.getElementById('table');
+const tbody = document.getElementById('tbody');
+const actions = document.getElementById('actions');
+const status = document.getElementById('status');
+const status2 = document.getElementById('status2');
+const deployBox = document.getElementById('deployBox');
+
+const CATEGORIES = ['standard', 'unique', 'adult', 'exclusive'];
+let rows = []; // { token, appId, filename, error, dupe, collisions, el }
+
+drop.addEventListener('click', () => fileInput.click());
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('hover'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('hover'));
+drop.addEventListener('drop', (e) => {
+  e.preventDefault();
+  drop.classList.remove('hover');
+  handleFiles([...e.dataTransfer.files].filter((f) => f.name.toLowerCase().endsWith('.zip')));
+});
+fileInput.addEventListener('change', () => handleFiles([...fileInput.files]));
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result.split(',')[1]);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+
+async function handleFiles(files) {
+  if (files.length === 0) return;
+  status.textContent = `Разбираю ${files.length}...`;
+  const payload = { files: await Promise.all(files.map(async (f) => ({ filename: f.name, base64: await fileToBase64(f) }))) };
+  const resp = await fetch('/api/parse', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  const { results } = await resp.json();
+  status.textContent = '';
+  for (const r of results) addRow(r);
+  table.style.display = '';
+  actions.style.display = '';
+}
+
+function addRow(r) {
+  const tr = document.createElement('tr');
+  if (r.error) {
+    tr.className = 'error';
+    tr.innerHTML = `<td></td><td colspan="6">${escapeHtml(r.filename)} — <span class="badge err">ошибка</span> ${escapeHtml(r.error)}</td>`;
+    tbody.appendChild(tr);
+    return;
+  }
+  if (r.dupe) tr.className = 'dupe';
+  else if (r.collisions?.length) tr.className = 'collision';
+
+  const include = document.createElement('input');
+  include.type = 'checkbox';
+  include.checked = !r.dupe;
+
+  const nameInput = document.createElement('input');
+  nameInput.type = 'text';
+  nameInput.value = r.suggestedName || '';
+  nameInput.placeholder = 'название';
+
+  const catSelect = document.createElement('select');
+  for (const c of CATEGORIES) {
+    const opt = document.createElement('option');
+    opt.value = c; opt.textContent = c;
+    catSelect.appendChild(opt);
+  }
+
+  const onlineCheck = document.createElement('input');
+  onlineCheck.type = 'checkbox';
+
+  const removeBtn = document.createElement('button');
+  removeBtn.className = 'ghost';
+  removeBtn.textContent = '✕';
+  removeBtn.onclick = async () => {
+    await fetch('/api/discard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: r.token }) });
+    tr.remove();
+    rows = rows.filter((x) => x.token !== r.token);
+  };
+
+  const td1 = document.createElement('td'); td1.appendChild(include);
+  const td2 = document.createElement('td');
+  td2.innerHTML = `<div>${escapeHtml(r.filename)}</div><div class="mono">appid ${r.appId}</div>` +
+    (r.dupe ? `<div class="note"><span class="badge err">дубликат</span> уже есть как "${escapeHtml(r.dupe.name)}"</div>` : '') +
+    (r.collisions?.length ? `<div class="note"><span class="badge warn">коллизия</span> depot уже у "${escapeHtml(r.collisions[0].ownerName)}"</div>` : '') +
+    (r.warnings?.length ? `<div class="note">${escapeHtml(r.warnings.join('; '))}</div>` : '');
+  const td3 = document.createElement('td'); td3.appendChild(nameInput);
+  const td4 = document.createElement('td'); td4.appendChild(catSelect);
+  const td5 = document.createElement('td'); td5.appendChild(onlineCheck);
+  const td6 = document.createElement('td'); td6.textContent = r.depotCount;
+  const td7 = document.createElement('td'); td7.appendChild(removeBtn);
+
+  tr.append(td1, td2, td3, td4, td5, td6, td7);
+  tbody.appendChild(tr);
+
+  rows.push({
+    token: r.token, include, nameInput, catSelect, onlineCheck,
+    force: !!r.collisions?.length,
+  });
+}
+
+document.getElementById('commitBtn').addEventListener('click', async () => {
+  const games = rows
+    .filter((r) => r.include.checked)
+    .map((r) => ({
+      token: r.token,
+      name: r.nameInput.value,
+      category: r.catSelect.value,
+      online: r.onlineCheck.checked,
+      force: r.force,
+    }));
+  if (games.length === 0) { status2.textContent = 'Ничего не выбрано'; return; }
+
+  status2.textContent = `Добавляю ${games.length}...`;
+  const resp = await fetch('/api/commit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ games }) });
+  const { results } = await resp.json();
+  const ok = results.filter((r) => r.success).length;
+  const failed = results.filter((r) => !r.success);
+  status2.textContent = `Добавлено: ${ok}/${results.length}` + (failed.length ? ` — ошибки: ${failed.map((f) => f.error).join('; ')}` : '');
+  if (ok > 0) deployBox.style.display = 'block';
+});
+
+document.getElementById('deployBtn').addEventListener('click', async () => {
+  const passphrase = document.getElementById('passphrase').value;
+  const log = document.getElementById('deployLog');
+  if (!passphrase) { log.textContent = 'Введи пароль от SSH-ключа'; return; }
+  log.textContent = 'Деплою...';
+  const resp = await fetch('/api/deploy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ passphrase }) });
+  const data = await resp.json();
+  log.textContent = (data.log || []).join('\n');
+  document.getElementById('passphrase').value = '';
+});
+
+function escapeHtml(s) {
+  const d = document.createElement('div');
+  d.textContent = s ?? '';
+  return d.innerHTML;
+}
+</script>
+</body>
+</html>
