@@ -51,6 +51,16 @@
   .badge.warn { background: rgba(245,185,76,.15); color: var(--warn); }
   .note { font-size: 10.5px; color: var(--text-dim); margin-top: 2px; }
 
+  tr.archiveRow td { border-bottom: 1px solid var(--border); padding: 6px 8px 10px; }
+  .archiveDrop {
+    border: 1.5px dashed var(--border); border-radius: 8px; padding: 8px 12px;
+    color: var(--text-dim); cursor: pointer; font-size: 11.5px; transition: all .15s;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .archiveDrop.hover { border-color: var(--primary); background: rgba(58,123,255,.06); color: var(--text); }
+  .archiveDrop.filled { border-color: var(--ok); color: var(--text); }
+  .archiveDrop input { display: none; }
+
   .actions { display: flex; gap: 10px; margin-top: 18px; align-items: center; }
   button {
     border: none; border-radius: 8px; padding: 9px 16px; font-size: 12.5px; font-weight: 600;
@@ -152,6 +162,14 @@ drop.addEventListener('drop', (e) => {
 });
 fileInput.addEventListener('change', () => handleFiles([...fileInput.files]));
 
+// A 413/500 from Express (or a proxy) comes back as an HTML error page, not
+// JSON — resp.json() would throw "Unexpected token '<'" and hide the real
+// status. Fall back to the status text so failures stay readable.
+async function safeJson(resp) {
+  try { return await resp.json(); }
+  catch { return { error: `${resp.status} ${resp.statusText}` }; }
+}
+
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
@@ -166,9 +184,10 @@ async function handleFiles(files) {
   status.textContent = `Разбираю ${files.length}...`;
   const payload = { files: await Promise.all(files.map(async (f) => ({ filename: f.name, base64: await fileToBase64(f) }))) };
   const resp = await fetch('/api/parse', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-  const { results } = await resp.json();
+  const data = await safeJson(resp);
   status.textContent = '';
-  for (const r of results) addRow(r);
+  if (!resp.ok || !data.results) { status.textContent = `Ошибка: ${data.error || 'неизвестная'}`; return; }
+  for (const r of data.results) addRow(r);
   table.style.display = '';
   actions.style.display = '';
 }
@@ -230,10 +249,61 @@ function addRow(r) {
   tr.append(td1, td2, td3, td4, td5, td6, td7);
   tbody.appendChild(tr);
 
-  rows.push({
-    token: r.token, include, nameInput, catSelect, onlineCheck,
-    force: !!r.collisions?.length,
+  // Second row: archive drop zone for Online/exclusive content, shown only
+  // when relevant (Online checked, or category is exclusive — matches the
+  // server's own rewriteOnlineUrlForExclusive rule that exclusive games'
+  // "online" content lives under storage/exclusive/ instead of storage/Online/).
+  const archiveTr = document.createElement('tr');
+  archiveTr.className = 'archiveRow';
+  archiveTr.style.display = 'none';
+  const archiveTd = document.createElement('td');
+  archiveTd.colSpan = 7;
+  const archiveDrop = document.createElement('div');
+  archiveDrop.className = 'archiveDrop';
+  const archiveFileInput = document.createElement('input');
+  archiveFileInput.type = 'file';
+  archiveFileInput.accept = '.zip,.rar';
+  const archiveLabel = document.createElement('span');
+  const setArchiveLabel = () => {
+    const dest = catSelect.value === 'exclusive' ? 'exclusive/' : 'Online/';
+    archiveLabel.textContent = rowObj.archiveFile
+      ? `${rowObj.archiveFile.filename} → storage/${dest}${r.appId}/`
+      : `Перетащи .zip/.rar с контентом → storage/${dest}${r.appId}/ (необязательно)`;
+    archiveDrop.classList.toggle('filled', !!rowObj.archiveFile);
+  };
+  archiveDrop.append(archiveLabel, archiveFileInput);
+  archiveTd.appendChild(archiveDrop);
+  archiveTr.appendChild(archiveTd);
+  tbody.appendChild(archiveTr);
+
+  archiveDrop.addEventListener('click', () => archiveFileInput.click());
+  archiveDrop.addEventListener('dragover', (e) => { e.preventDefault(); archiveDrop.classList.add('hover'); });
+  archiveDrop.addEventListener('dragleave', () => archiveDrop.classList.remove('hover'));
+  const takeArchiveFile = async (file) => {
+    if (!file) return;
+    rowObj.archiveFile = { filename: file.name, base64: await fileToBase64(file) };
+    setArchiveLabel();
+  };
+  archiveDrop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    archiveDrop.classList.remove('hover');
+    takeArchiveFile([...e.dataTransfer.files].find((f) => /\.(zip|rar)$/i.test(f.name)));
   });
+  archiveFileInput.addEventListener('change', () => takeArchiveFile(archiveFileInput.files[0]));
+
+  const updateArchiveRowVisibility = () => {
+    archiveTr.style.display = (onlineCheck.checked || catSelect.value === 'exclusive') ? '' : 'none';
+    setArchiveLabel();
+  };
+  onlineCheck.addEventListener('change', updateArchiveRowVisibility);
+  catSelect.addEventListener('change', updateArchiveRowVisibility);
+
+  const rowObj = {
+    token: r.token, include, nameInput, catSelect, onlineCheck,
+    force: !!r.collisions?.length, archiveFile: null,
+  };
+  rows.push(rowObj);
+  updateArchiveRowVisibility();
 }
 
 let passphraseSaved = false;
@@ -255,7 +325,7 @@ async function doDeploy(passphrase, remember) {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ passphrase: passphrase || undefined, remember }),
   });
-  const data = await resp.json();
+  const data = await safeJson(resp);
   log.textContent = (data.log || [data.error]).join('\n');
   if (remember) refreshPassphraseStatus();
   return data.success === true;
@@ -270,15 +340,21 @@ document.getElementById('commitBtn').addEventListener('click', async () => {
       category: r.catSelect.value,
       online: r.onlineCheck.checked,
       force: r.force,
+      onlineArchive: r.archiveFile,
     }));
   if (games.length === 0) { status2.textContent = 'Ничего не выбрано'; return; }
 
   status2.textContent = `Добавляю ${games.length}...`;
   const resp = await fetch('/api/commit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ games }) });
-  const { results } = await resp.json();
+  const data = await safeJson(resp);
+  if (!resp.ok || !data.results) { status2.textContent = `Ошибка: ${data.error || 'неизвестная'}`; return; }
+  const { results } = data;
   const ok = results.filter((r) => r.success).length;
   const failed = results.filter((r) => !r.success);
-  status2.textContent = `Добавлено: ${ok}/${results.length}` + (failed.length ? ` — ошибки: ${failed.map((f) => f.error).join('; ')}` : '');
+  const archiveErrors = results.filter((r) => r.archiveError);
+  status2.textContent = `Добавлено: ${ok}/${results.length}` +
+    (failed.length ? ` — ошибки: ${failed.map((f) => f.error).join('; ')}` : '') +
+    (archiveErrors.length ? ` — архив не распаковался: ${archiveErrors.map((f) => f.archiveError).join('; ')}` : '');
   if (ok === 0) return;
 
   deployBox.style.display = 'block';

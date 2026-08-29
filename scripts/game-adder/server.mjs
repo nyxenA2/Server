@@ -22,8 +22,8 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   extractAndParseZip, fetchSteamName, loadGamesData, checkConflicts,
-  insertGameEntry, stageFiles, cleanupExtractDir, CATEGORY_ARRAY,
-  STORAGE_LUA_DIR, STORAGE_MANIFEST_DIR, GAMES_PATH,
+  insertGameEntry, stageFiles, cleanupExtractDir, extractOnlineContent, CATEGORY_ARRAY,
+  STORAGE_LUA_DIR, STORAGE_MANIFEST_DIR, STORAGE_ONLINE_DIR, STORAGE_EXCLUSIVE_DIR, GAMES_PATH,
 } from '../lib/gameZip.mjs';
 import { hasSavedPassphrase, savePassphrase, loadPassphrase } from './lib/vpsSecret.mjs';
 
@@ -43,7 +43,7 @@ function readEnv() {
 }
 
 const app = express();
-app.use(express.json({ limit: '100mb' })); // zips travel as base64 in JSON — see rationale below
+app.use(express.json({ limit: '2gb' })); // zips travel as base64 in JSON (+33% over raw) — see rationale below
 app.use(express.static(join(import.meta.dirname, 'public')));
 
 /// token -> { extractDir, appId, luaFile, manifestFiles, depots }, filled by
@@ -112,7 +112,22 @@ app.post('/api/commit', (req, res) => {
       if (parsed.depots.length > 0) entry.depots = parsed.depots;
       insertGameEntry(g.category, entry);
       stageFiles(parsed.extractDir, parsed.luaFile, parsed.manifestFiles);
-      results.push({ token: g.token, success: true, entry });
+
+      let archiveError = null;
+      if (g.onlineArchive?.base64) {
+        const ext = g.onlineArchive.filename?.toLowerCase().endsWith('.rar') ? '.rar' : '.zip';
+        const tmpArchive = join(tmpdir(), `nova-game-adder-online-${randomUUID()}${ext}`);
+        try {
+          writeFileSync(tmpArchive, Buffer.from(g.onlineArchive.base64, 'base64'));
+          extractOnlineContent(tmpArchive, parsed.appId, g.category);
+        } catch (e) {
+          archiveError = e.message;
+        } finally {
+          rmSync(tmpArchive, { force: true });
+        }
+      }
+
+      results.push({ token: g.token, success: true, entry, archiveError });
     } catch (e) {
       results.push({ token: g.token, success: false, error: e.message });
     } finally {
@@ -169,6 +184,14 @@ app.post('/api/deploy', async (req, res) => {
     if (manifestFiles.length > 0) {
       log.push(`Uploading ${manifestFiles.length} .manifest file(s)...`);
       execFileSync('scp', [...sshOpts, ...manifestFiles.map((f) => join(STORAGE_MANIFEST_DIR, f)), `${VPS_HOST}:${VPS_DIR}/storage/manifests/`]);
+    }
+
+    for (const [localDir, remoteSub] of [[STORAGE_ONLINE_DIR, 'Online'], [STORAGE_EXCLUSIVE_DIR, 'exclusive']]) {
+      const appDirs = existsSync(localDir) ? readdirSync(localDir) : [];
+      for (const appId of appDirs) {
+        log.push(`Uploading ${remoteSub}/${appId}/...`);
+        execFileSync('scp', [...sshOpts, '-r', join(localDir, appId), `${VPS_HOST}:${VPS_DIR}/storage/${remoteSub}/`]);
+      }
     }
 
     log.push('Uploading games.js...');

@@ -877,6 +877,17 @@ app.post('/api/admin/revoke-user', adminLimiter, (req, res) => {
 // bonus, no purchase commission) and a promoter (25% purchase commission,
 // paid out manually — no auto sapphires). Manual-only by design: promoters
 // are hand-picked affiliates, not something a user opts into themselves.
+// Instant reset of every user's activation quota for the current 3-day
+// cycle — the same thing that happens per-user automatically once their
+// CYCLE_TIME elapses, just triggered for everyone right now instead of
+// waiting on each user's own clock.
+app.post('/api/admin/reset-activations', adminLimiter, (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  const count = db.resetAllActivationCycles();
+  console.log(`[ADMIN] activation cycles reset for ${count} users`);
+  res.json({ success: true, count });
+});
+
 app.post('/api/admin/set-promoter', adminLimiter, (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   const { email, is_promoter } = req.body;

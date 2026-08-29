@@ -21,6 +21,12 @@ export const CATEGORY_ARRAY = {
 export const GAMES_PATH = join(import.meta.dirname, '..', '..', 'games.js');
 export const STORAGE_LUA_DIR = join(import.meta.dirname, '..', '..', 'storage', 'lua');
 export const STORAGE_MANIFEST_DIR = join(import.meta.dirname, '..', '..', 'storage', 'manifests');
+// Capitalization matches the real VPS layout (server.js's fileGate/
+// rewriteOnlineUrlForExclusive) — "Online" for the regular online-fix
+// content every tier gets, "exclusive" (lowercase, on purpose, matches
+// games.js's own category name) for MAX-only addon content.
+export const STORAGE_ONLINE_DIR = join(import.meta.dirname, '..', '..', 'storage', 'Online');
+export const STORAGE_EXCLUSIVE_DIR = join(import.meta.dirname, '..', '..', 'storage', 'exclusive');
 
 /// Extracts a bot .zip into a scratch temp dir and parses it: appid from the
 /// lone .lua's filename, depots from `<depotId>_<manifestId>.manifest`
@@ -139,4 +145,43 @@ export function stageFiles(extractDir, luaFile, manifestFiles) {
 
 export function cleanupExtractDir(extractDir) {
   rmSync(extractDir, { recursive: true, force: true });
+}
+
+/// Extracts a .zip or .rar of online/addon content straight into
+/// storage/Online/<appId>/ (or storage/exclusive/<appId>/ for an exclusive-
+/// category game — see server.js's rewriteOnlineUrlForExclusive for why
+/// that split exists). Whatever structure the archive contains lands
+/// exactly as-is under <appId>/ — no flattening/guessing about a wrapper
+/// folder, since there's no fixed convention for these like there is for
+/// the bot's lua/manifest zips.
+///
+/// .zip via PowerShell's Expand-Archive (same as everywhere else in this
+/// codebase, no dependency). .rar via WinRAR's bundled UnRAR.exe — real
+/// unrar support needs an external tool either way (Node/PowerShell have
+/// none built in); this is the one already installed on this machine.
+export function extractOnlineContent(archivePath, appId, category) {
+  const destRoot = category === 'exclusive' ? STORAGE_EXCLUSIVE_DIR : STORAGE_ONLINE_DIR;
+  const destDir = join(destRoot, appId);
+  mkdirSync(destDir, { recursive: true });
+
+  const lower = archivePath.toLowerCase();
+  if (lower.endsWith('.zip')) {
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-Command',
+      `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
+    ]);
+  } else if (lower.endsWith('.rar')) {
+    const unrarPaths = [
+      'C:\\Program Files\\WinRAR\\UnRAR.exe',
+      'C:\\Program Files (x86)\\WinRAR\\UnRAR.exe',
+    ];
+    const unrar = unrarPaths.find(existsSync);
+    if (!unrar) throw new Error('UnRAR.exe not found (WinRAR not installed) — can\'t extract .rar');
+    // x = extract with full paths, -o+ = overwrite without prompting,
+    // -y = assume yes to any other prompt (never wait on stdin).
+    execFileSync(unrar, ['x', '-o+', '-y', archivePath, destDir + '\\']);
+  } else {
+    throw new Error(`unsupported archive type (need .zip or .rar): ${archivePath}`);
+  }
+  return destDir;
 }

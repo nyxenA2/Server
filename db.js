@@ -344,6 +344,16 @@ function countReferralUsers(referralCode) {
 
 function getAllUsers() { return Array.from(userCache.values()); }
 
+function resetAllActivationCycles() {
+  const now = Date.now();
+  let count = 0;
+  for (const u of userCache.values()) {
+    saveUser({ ...u, activations_this_cycle: 0, last_cycle_start: now });
+    count++;
+  }
+  return count;
+}
+
 // "История приглашений" for a regular (non-promoter) referrer — who they
 // referred and whether that account has verified (the point where the
 // referrer's flat 25-sapphire bonus fired). No money figures in here, unlike
@@ -633,7 +643,7 @@ function saveSteamDesc(gameId, description) {
 module.exports = {
   init,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, getUserByReferralCode, isReferralCodeTaken,
-  saveUser, createUser, countReferralUsers, getReferredUsers, getAllUsers, addSapphires, claimDailyLogin,
+  saveUser, createUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
   getKey, saveKey, getAllKeys, activateKeyTx,
   getReferralPayouts, getReferralEarnings,
   recordGameActivation, getTopGames,
