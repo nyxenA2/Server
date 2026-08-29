@@ -907,6 +907,13 @@ app.post('/api/admin/reload-games', adminLimiter, (req, res) => {
     exclusive: exclusiveGames.length,
   };
   console.log(`[ADMIN] games.js reloaded —`, counts);
+  // Fire-and-forget: fetchSteamDescsBatch only ran once, for the catalog
+  // that existed at boot — a game added via Game Adder/add-game.mjs has no
+  // cached description and would show "недоступно" until the next full
+  // restart otherwise. Already-cached ids are skipped inside the batch
+  // fetch itself (steamDescCache[id] !== undefined), so this is cheap.
+  fetchSteamDescsBatch([...standardGames, ...uniqueGames, ...adultGames, ...exclusiveGames].map((g) => g.id))
+    .catch((e) => console.error('[STEAM] post-reload prefetch failed:', e.message));
   res.json({ success: true, counts });
 });
 
