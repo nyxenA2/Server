@@ -481,7 +481,9 @@ app.post('/api/verify-email', codeLimiter, async (req, res) => {
   const REFERRAL_CAP = 50;
   if (wasFirstVerification && user.referred_by) {
     const referrer = db.getUserByReferralCode(user.referred_by);
-    if (referrer && db.countReferralUsers(user.referred_by) <= REFERRAL_CAP) {
+    // Promoters don't get this flat bonus — they earn a purchase commission
+    // instead (activate-key below), tracked in referral_payouts.
+    if (referrer && !referrer.is_promoter && db.countReferralUsers(user.referred_by) <= REFERRAL_CAP) {
       db.addSapphires(referrer.email, 25);
     }
     // Welcome bonus for the account that entered the code — the sign-up
@@ -513,13 +515,15 @@ app.post('/api/create-referral', authLimiter, (req, res) => {
   res.json({ code: trimmed });
 });
 
-// Payout ledger for the account's own referral code: every sapphire promo
-// code (100/250/500) a referred account redeemed, with the 40% commission
-// this account earned from it. The referred account's email is half-masked —
-// this is someone else's account being surfaced to a third party.
+// Payout ledger — promoters only. Every sapphire promo code (100/250/500) a
+// referred account redeemed, with the 25% commission this account earned
+// from it (paid out manually at month's end — this is just the running
+// tally). The referred account's email is half-masked — this is someone
+// else's account being surfaced to a third party.
 app.get('/api/referral-ledger', (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
+  if (!user.is_promoter) return res.status(403).json({ error: 'Not a promoter account' });
   const items = db.getReferralPayouts(user.email).map((r) => ({
     email_masked: maskEmail(r.referred_email),
     sapphires: r.sapphires,
@@ -527,6 +531,19 @@ app.get('/api/referral-ledger', (req, res) => {
     created_at: new Date(r.created_at).toISOString(),
   }));
   res.json({ items, total_earned: db.getReferralEarnings(user.email) });
+});
+
+// "История приглашений" — regular (non-promoter) referrers. Who they
+// referred and whether that account verified yet (the point their flat
+// 25-sapphire bonus paid out) — no money figures, unlike the ledger above.
+app.get('/api/referral-history', (req, res) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const items = db.getReferredUsers(user.referral_code).map((u) => ({
+    email_masked: maskEmail(u.email),
+    verified: u.email_verified,
+  }));
+  res.json({ items });
 });
 
 app.post('/api/activate-key', authLimiter, async (req, res) => {
@@ -577,24 +594,30 @@ app.post('/api/activate-key', authLimiter, async (req, res) => {
 
   // Referral commission: redeeming an actually-paid sapphire promo code (the
   // 100/250/500 packs sold on FunPay — key.source === 'funpay', the default)
-  // while `referred_by` is set pays the referrer 40% of the sapphire amount,
-  // in sapphires (1 sapphire = 1 ruble). A comp/goodwill sapphire key
-  // (source: 'admin') never triggers this — no real purchase happened, so
-  // there's nothing to pay a cut of. Recorded in referral_payouts so it
-  // shows up in that referrer's payout ledger.
-  const REFERRAL_COMMISSION_RATE = 0.4;
+  // while `referred_by` is set AND the referrer is a promoter (admin-flagged,
+  // see /api/admin/set-promoter) pays the referrer 25% of the sapphire
+  // amount, in sapphires (1 sapphire = 1 ruble) — paid out manually at
+  // month's end, this just accrues the ledger row. A regular (non-promoter)
+  // referrer earns no commission here — they got their flat 25-sapphire cut
+  // already, on the referral's email verification. A comp/goodwill sapphire
+  // key (source: 'admin') never triggers this either way — no real purchase
+  // happened, so there's nothing to pay a cut of. Recorded in
+  // referral_payouts so it shows up in that promoter's payout ledger.
+  const REFERRAL_COMMISSION_RATE = 0.25;
   let payout = null;
   if (reward === 'sapphires' && key.source === 'funpay' && user.referred_by) {
     const referrer = db.getUserByReferralCode(user.referred_by);
-    const commission = Math.floor((key.cycles || 0) * REFERRAL_COMMISSION_RATE);
-    if (referrer && referrer.email !== user.email && commission > 0) {
-      payout = {
-        referrer_email: referrer.email,
-        referred_email: user.email,
-        sapphires: key.cycles || 0,
-        commission,
-        key_code: key.code,
-      };
+    if (referrer && referrer.is_promoter && referrer.email !== user.email) {
+      const commission = Math.floor((key.cycles || 0) * REFERRAL_COMMISSION_RATE);
+      if (commission > 0) {
+        payout = {
+          referrer_email: referrer.email,
+          referred_email: user.email,
+          sapphires: key.cycles || 0,
+          commission,
+          key_code: key.code,
+        };
+      }
     }
   }
 
@@ -732,6 +755,7 @@ app.get('/api/user-status', (req, res) => {
     tier_expiry:      user.exp_date ? new Date(user.exp_date).toISOString() : null,
     referral_code:    user.referral_code ?? null,
     referral_used_by: db.countReferralUsers(user.referral_code),
+    is_promoter:      !!user.is_promoter,
     email_verified:   user.email_verified === 1,
     contact_email:    user.contact_email ?? null,
     login_email:      user.email,
@@ -848,6 +872,21 @@ app.post('/api/admin/revoke-user', adminLimiter, (req, res) => {
   res.json({ success: true });
 });
 
+// Flips an account between a regular referrer (flat 25-sapphire signup
+// bonus, no purchase commission) and a promoter (25% purchase commission,
+// paid out manually — no auto sapphires). Manual-only by design: promoters
+// are hand-picked affiliates, not something a user opts into themselves.
+app.post('/api/admin/set-promoter', adminLimiter, (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  const { email, is_promoter } = req.body;
+  if (!email) return res.status(400).json({ error: 'Missing email' });
+  const user = db.getUserByEmail(normEmail(email));
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  db.saveUser({ ...user, is_promoter: is_promoter ? 1 : 0 });
+  console.log(`[ADMIN] ${user.email} is_promoter → ${!!is_promoter}`);
+  res.json({ success: true, email: user.email, is_promoter: !!is_promoter });
+});
+
 // Shared shape for every Discord-bot-facing account payload (/lookup,
 // /whoami, link-confirm) — mirrors /api/user-status so the bot embed and the
 // launcher's own status screen never drift apart. Computed on a copy and
@@ -868,6 +907,7 @@ function discordAccountPayload(rawUser) {
     login_email:      user.email,
     referral_code:    user.referral_code ?? null,
     referral_used_by: db.countReferralUsers(user.referral_code),
+    is_promoter:      !!user.is_promoter,
     login_streak:     user.login_streak ?? 0,
   };
 }

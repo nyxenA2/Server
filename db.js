@@ -111,6 +111,11 @@ try { db.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAU
 try { db.exec(`ALTER TABLE users ADD COLUMN sapphires INTEGER NOT NULL DEFAULT 0`); } catch {}
 try { db.exec(`ALTER TABLE users ADD COLUMN login_streak INTEGER NOT NULL DEFAULT 0`); } catch {}
 try { db.exec(`ALTER TABLE users ADD COLUMN last_login_ymd TEXT`); } catch {}
+// Promoter: admin-flagged affiliate account (set via /api/admin/set-promoter).
+// Earns the 25% purchase commission (referral_payouts) instead of the flat
+// 25-sapphire signup bonus a regular referrer gets — see server.js's
+// /api/verify-email and /api/activate-key referral logic.
+try { db.exec(`ALTER TABLE users ADD COLUMN is_promoter INTEGER NOT NULL DEFAULT 0`); } catch {}
 // Existing rows default to 'funpay' (same as the column default) — every key
 // created before this column existed was a FunPay sapphire pack, so nothing
 // that used to earn referral commission stops earning it.
@@ -156,6 +161,7 @@ function _rowToUser(row) {
     sapphires:              row.sapphires ?? 0,
     login_streak:           row.login_streak ?? 0,
     last_login_ymd:         row.last_login_ymd ?? null,
+    is_promoter:            row.is_promoter ?? 0,
   };
 }
 
@@ -174,12 +180,12 @@ const stmtUpsertUser = db.prepare(`
     (email, password, hwid, tier, last_cycle_start, activations_this_cycle,
      extra_activations, exp_date, referral_code, referred_by, secret_word_hash,
      email_verified, verify_code, verify_code_exp, reset_code, reset_code_exp,
-     contact_email, pending_email, token_version, sapphires, login_streak, last_login_ymd)
+     contact_email, pending_email, token_version, sapphires, login_streak, last_login_ymd, is_promoter)
   VALUES
     (@email, @password, @hwid, @tier, @last_cycle_start, @activations_this_cycle,
      @extra_activations, @exp_date, @referral_code, @referred_by, @secret_word_hash,
      @email_verified, @verify_code, @verify_code_exp, @reset_code, @reset_code_exp,
-     @contact_email, @pending_email, @token_version, @sapphires, @login_streak, @last_login_ymd)
+     @contact_email, @pending_email, @token_version, @sapphires, @login_streak, @last_login_ymd, @is_promoter)
   ON CONFLICT(email) DO UPDATE SET
     password               = excluded.password,
     hwid                   = excluded.hwid,
@@ -201,7 +207,8 @@ const stmtUpsertUser = db.prepare(`
     token_version          = excluded.token_version,
     sapphires              = excluded.sapphires,
     login_streak           = excluded.login_streak,
-    last_login_ymd         = excluded.last_login_ymd
+    last_login_ymd         = excluded.last_login_ymd,
+    is_promoter            = excluded.is_promoter
 `);
 
 const stmtGetKey     = db.prepare('SELECT * FROM keys WHERE code = ?');
@@ -264,6 +271,7 @@ function saveUser(userObj) {
     sapphires:              merged.sapphires ?? 0,
     login_streak:           merged.login_streak ?? 0,
     last_login_ymd:         merged.last_login_ymd ?? null,
+    is_promoter:            merged.is_promoter ?? 0,
   });
   return merged;
 }
@@ -335,6 +343,19 @@ function countReferralUsers(referralCode) {
 }
 
 function getAllUsers() { return Array.from(userCache.values()); }
+
+// "История приглашений" for a regular (non-promoter) referrer — who they
+// referred and whether that account has verified (the point where the
+// referrer's flat 25-sapphire bonus fired). No money figures in here, unlike
+// referral_payouts — regular referrers don't earn a purchase commission.
+function getReferredUsers(referralCode) {
+  if (!referralCode) return [];
+  const out = [];
+  for (const u of userCache.values()) {
+    if (u.referred_by === referralCode) out.push({ email: u.email, email_verified: u.email_verified === 1 });
+  }
+  return out;
+}
 
 function getKey(code) {
   if (!code) return null;
@@ -612,7 +633,7 @@ function saveSteamDesc(gameId, description) {
 module.exports = {
   init,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, getUserByReferralCode, isReferralCodeTaken,
-  saveUser, createUser, countReferralUsers, getAllUsers, addSapphires, claimDailyLogin,
+  saveUser, createUser, countReferralUsers, getReferredUsers, getAllUsers, addSapphires, claimDailyLogin,
   getKey, saveKey, getAllKeys, activateKeyTx,
   getReferralPayouts, getReferralEarnings,
   recordGameActivation, getTopGames,
