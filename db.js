@@ -618,6 +618,13 @@ const stmtUpsertDiscordLink = db.prepare(`
   ON CONFLICT(discord_id) DO UPDATE SET email = excluded.email, linked_at = excluded.linked_at
 `);
 const stmtGetDiscordLink = db.prepare('SELECT email FROM discord_links WHERE discord_id = ?');
+// Reverse of the above: the account asking "is my Discord linked?" knows its
+// own email, not the Discord id. `discord_id` is the primary key, so one
+// account could in principle be linked from two Discord users — the newest
+// link wins, which is the one /link most recently confirmed.
+const stmtGetDiscordLinkByEmail = db.prepare(
+  'SELECT discord_id, linked_at FROM discord_links WHERE email = ? ORDER BY linked_at DESC LIMIT 1'
+);
 const stmtDeleteDiscordLink = db.prepare('DELETE FROM discord_links WHERE discord_id = ?');
 
 function upsertLinkCode(discordId, email, code, expiresAt) {
@@ -629,6 +636,7 @@ function upsertDiscordLink(discordId, email) {
   stmtUpsertDiscordLink.run({ discord_id: discordId, email, linked_at: Date.now() });
 }
 function getEmailByDiscordId(discordId) { return stmtGetDiscordLink.get(discordId)?.email ?? null; }
+function getDiscordLinkByEmail(email) { return stmtGetDiscordLinkByEmail.get(email) ?? null; }
 function deleteDiscordLink(discordId) { stmtDeleteDiscordLink.run(discordId); }
 
 function getAllSteamDescs() {
@@ -653,5 +661,5 @@ module.exports = {
   getAllSteamDescs, saveSteamDesc,
   getRental, getActiveRentals, rentGameTx,
   upsertLinkCode, getLinkCode, deleteLinkCode,
-  upsertDiscordLink, getEmailByDiscordId, deleteDiscordLink,
+  upsertDiscordLink, getEmailByDiscordId, getDiscordLinkByEmail, deleteDiscordLink,
 };

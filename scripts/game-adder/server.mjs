@@ -193,11 +193,17 @@ app.post('/api/deploy', async (req, res) => {
       execFileSync('scp', [...sshOpts, ...manifestFiles.map((f) => join(STORAGE_MANIFEST_DIR, f)), `${VPS_HOST}:${VPS_DIR}/storage/manifests/`]);
     }
 
+    // Content dirs can be hundreds of MB — a `.deployed` marker (written
+    // right after a successful scp) skips re-uploading the same appid on
+    // every future deploy. Delete the marker to force a re-upload.
     for (const [localDir, remoteSub] of [[STORAGE_ONLINE_DIR, 'Online'], [STORAGE_EXCLUSIVE_DIR, 'exclusive']]) {
       const appDirs = existsSync(localDir) ? readdirSync(localDir) : [];
       for (const appId of appDirs) {
+        const marker = join(localDir, appId, '.deployed');
+        if (existsSync(marker)) continue;
         log.push(`Uploading ${remoteSub}/${appId}/...`);
         execFileSync('scp', [...sshOpts, '-r', join(localDir, appId), `${VPS_HOST}:${VPS_DIR}/storage/${remoteSub}/`]);
+        writeFileSync(marker, new Date().toISOString());
       }
     }
 

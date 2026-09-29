@@ -746,6 +746,10 @@ app.get('/api/user-status', (req, res) => {
   user = refreshUserStatus({ ...user });
   user.tier = user.tier.toUpperCase();
   db.saveUser(user);
+  // The caller's own Discord link, if /link + /verify-link ever completed.
+  // Lookup by Discord id stays bot-only; this direction is the account
+  // asking about itself, which is what the web profile page shows.
+  const discordLink = db.getDiscordLinkByEmail(user.email);
   res.json({
     tier:             user.tier,
     activations:      user.activations_this_cycle,
@@ -762,6 +766,9 @@ app.get('/api/user-status', (req, res) => {
     login_email:      user.email,
     sapphires:        user.sapphires ?? 0,
     login_streak:     user.login_streak ?? 0,
+    discord:          discordLink
+      ? { id: discordLink.discord_id, linked_at: new Date(discordLink.linked_at).toISOString() }
+      : null,
   });
 });
 
@@ -1084,6 +1091,16 @@ app.get('/api/games', (_req, res) => {
   res.json(games);
 });
 
+// Public showcase for the marketing site — id/name/category only, no
+// depots/manifests (those stay server-side). Deliberately excludes
+// adultGames: everything else needs no login to browse on the launcher
+// either, adult content does.
+app.get('/api/games-showcase', (_req, res) => {
+  const games = [...standardGames, ...uniqueGames, ...exclusiveGames]
+    .map(g => ({ id: g.id, name: g.name, category: g.category }));
+  res.json(games);
+});
+
 app.get('/api/unique-games', (req, res) => {
   let user = requireAuth(req, res);
   if (!user) return;
@@ -1185,9 +1202,6 @@ const staticOptions = { dotfiles: 'deny', index: false, redirect: false };
 // default-deny branch. Lowercase — normalizedPath() lowercases before matching.
 const PUBLIC_STORAGE_PREFIXES = [
   '/steamtools.zip',
-  '/st-setup-1.8.30.exe',
-  '/dwmapi.dll',
-  '/xinput1_4.dll',
   '/grimzapret.zip',
 ];
 // GrimZapret.zip/lua/manifests/Online/ are ~3GB — kept out of the repo.
