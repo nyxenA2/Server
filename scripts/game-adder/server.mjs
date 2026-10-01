@@ -20,6 +20,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import {
   extractAndParseZip, fetchSteamInfo, loadGamesData, checkConflicts,
   insertGameEntry, stageFiles, cleanupExtractDir, extractOnlineContent, CATEGORY_ARRAY,
@@ -206,6 +207,23 @@ app.post('/api/deploy', async (req, res) => {
         log.push(`Uploading ${remoteSub}/${appId}/...`);
         execFileSync('scp', [...sshOpts, '-r', join(localDir, appId), `${VPS_HOST}:${VPS_DIR}/storage/${remoteSub}/`]);
         writeFileSync(marker, new Date().toISOString());
+      }
+    }
+
+    // The Discord bot's /add writes games.js on the VPS directly — pull in
+    // any games it added that this copy doesn't have, or uploading would
+    // silently drop them.
+    // ponytail: merge by appid only; a game deleted here but still on the VPS comes back — delete it on the VPS too.
+    const remoteGames = join(scratch, 'games.js');
+    execFileSync('scp', [...sshOpts, `${VPS_HOST}:${VPS_DIR}/games.js`, remoteGames]);
+    const remote = createRequire(import.meta.url)(remoteGames);
+    const local = loadGamesData();
+    const localIds = new Set(Object.values(CATEGORY_ARRAY).flatMap((v) => local[v].map((g) => g.id)));
+    for (const [category, varName] of Object.entries(CATEGORY_ARRAY)) {
+      for (const g of remote[varName]) {
+        if (localIds.has(g.id)) continue;
+        insertGameEntry(category, g);
+        log.push(`Pulled from VPS (added via Discord /add): ${g.name} (${g.id})`);
       }
     }
 
