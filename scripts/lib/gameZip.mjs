@@ -200,6 +200,32 @@ export function insertGameEntry(category, entry) {
   writeFileSync(GAMES_PATH, lines.join('\n'));
 }
 
+/// Rewrites one games.js entry (one JSON object per line, see insertGameEntry).
+/// `fn` gets a copy and returns the new entry, or null to remove the game.
+/// Same category keeps the line in place; a new category moves it to the end
+/// of that array. Returns the previous entry.
+export function editGameEntry(id, fn) {
+  const lines = readFileSync(GAMES_PATH, 'utf8').split('\n');
+  // Anchored on the line start: a depot id inside another entry can equal this appid.
+  const idx = lines.findIndex((l) => l.startsWith(`  {"id":${JSON.stringify(String(id))},`));
+  if (idx === -1) throw new Error(`appid ${id} not in games.js`);
+  const old = JSON.parse(lines[idx].trim().replace(/,$/, ''));
+  const next = fn({ ...old });
+  if (next && next.category === old.category) {
+    lines[idx] = '  ' + JSON.stringify(next) + (lines[idx].trimEnd().endsWith(',') ? ',' : '');
+    writeFileSync(GAMES_PATH, lines.join('\n'));
+    return old;
+  }
+  lines.splice(idx, 1); // a now-trailing comma before "];" is valid JS
+  writeFileSync(GAMES_PATH, lines.join('\n'));
+  if (next) insertGameEntry(next.category, next);
+  return old;
+}
+
+/// Games removed from the catalog on the VPS (Discord admin panel), so Game
+/// Adder's deploy merge doesn't resurrect them from a stale local games.js.
+export const REMOVED_GAMES_PATH = join(import.meta.dirname, '..', '..', 'games-removed.json');
+
 /// Copies the parsed archive's .lua/.manifest files into the local
 /// storage/ staging mirror (gitignored — real game content, not repo
 /// material) — same layout the VPS's STORAGE_DIR expects.

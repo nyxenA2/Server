@@ -210,20 +210,25 @@ app.post('/api/deploy', async (req, res) => {
       }
     }
 
-    // The Discord bot's /add writes games.js on the VPS directly — pull in
-    // any games it added that this copy doesn't have, or uploading would
-    // silently drop them.
-    // ponytail: merge by appid only; a game deleted here but still on the VPS comes back — delete it on the VPS too.
+    // The VPS games.js is the source of truth: the Discord admin panel adds,
+    // edits (category, online) and removes games there directly. Start from
+    // it and add only the games this copy has that it lacks — minus ones
+    // removed via Discord (games-removed.json), which would otherwise come back.
+    // ponytail: a game deleted only locally stays on the VPS — remove it from the Discord panel.
     const remoteGames = join(scratch, 'games.js');
+    const removedPath = join(scratch, 'games-removed.json');
     execFileSync('scp', [...sshOpts, `${VPS_HOST}:${VPS_DIR}/games.js`, remoteGames]);
-    const remote = createRequire(import.meta.url)(remoteGames);
+    try { execFileSync('scp', [...sshOpts, `${VPS_HOST}:${VPS_DIR}/games-removed.json`, removedPath]); } catch { /* none removed yet */ }
+    const removed = new Set(existsSync(removedPath) ? JSON.parse(readFileSync(removedPath, 'utf8')) : []);
     const local = loadGamesData();
-    const localIds = new Set(Object.values(CATEGORY_ARRAY).flatMap((v) => local[v].map((g) => g.id)));
+    const remote = createRequire(import.meta.url)(remoteGames);
+    const remoteIds = new Set(Object.values(CATEGORY_ARRAY).flatMap((v) => remote[v].map((g) => g.id)));
+    writeFileSync(GAMES_PATH, readFileSync(remoteGames));
     for (const [category, varName] of Object.entries(CATEGORY_ARRAY)) {
-      for (const g of remote[varName]) {
-        if (localIds.has(g.id)) continue;
+      for (const g of local[varName]) {
+        if (remoteIds.has(g.id) || removed.has(g.id)) continue;
         insertGameEntry(category, g);
-        log.push(`Pulled from VPS (added via Discord /add): ${g.name} (${g.id})`);
+        log.push(`New: ${g.name} (${g.id})`);
       }
     }
 
