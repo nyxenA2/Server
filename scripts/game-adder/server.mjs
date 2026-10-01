@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
-  extractAndParseZip, fetchSteamName, loadGamesData, checkConflicts,
+  extractAndParseZip, fetchSteamInfo, loadGamesData, checkConflicts,
   insertGameEntry, stageFiles, cleanupExtractDir, extractOnlineContent, CATEGORY_ARRAY,
   STORAGE_LUA_DIR, STORAGE_MANIFEST_DIR, STORAGE_ONLINE_DIR, STORAGE_EXCLUSIVE_DIR, GAMES_PATH,
 } from '../lib/gameZip.mjs';
@@ -65,14 +65,16 @@ app.post('/api/parse', async (req, res) => {
       const token = randomUUID();
       pending.set(token, parsed);
 
-      const name = await fetchSteamName(parsed.appId).catch(() => null);
+      const info = await fetchSteamInfo(parsed.appId).catch(() => ({ name: null, category: null, reason: 'Steam недоступен' }));
       const { dupeGame, collisions } = checkConflicts(parsed.appId, parsed.depots, loadGamesData());
 
       results.push({
         token,
         filename: f.filename,
         appId: parsed.appId,
-        suggestedName: name,
+        suggestedName: info.name,
+        suggestedCategory: info.category,
+        categoryReason: info.reason,
         depotCount: parsed.depots.length,
         warnings: parsed.warnings,
         dupe: dupeGame ? { name: dupeGame.name, category: dupeGame.category } : null,

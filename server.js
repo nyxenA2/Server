@@ -162,6 +162,8 @@ const authLimiter   = rateLimit({ windowMs: 10*60*1000, max: 20,   message: { er
 
 const codeLimiter   = rateLimit({ windowMs: 15*60*1000, max: 8,    message: { error: 'Too many attempts, try later' } });
 
+const profileLimiter = rateLimit({ windowMs: 10*60*1000, max: 30,  message: { error: 'Слишком много изменений профиля, попробуй позже' } });
+
 const adminLimiter  = rateLimit({ windowMs: 15*60*1000, max: 60,   message: { error: 'Too many admin requests' } });
 app.use(globalLimiter);
 
@@ -220,7 +222,8 @@ function tokenStillValid(decoded, user) {
 // `allowWeb: true` opts a route into accepting a website login token
 // (scope:'web', no hwid claim — see /api/web-login). Every other route stays
 // closed to it by default, so a web token leaking out of localStorage can
-// only read /api/user-status, not spend sapphires or activate keys.
+// only read the account (status, profile, history, referrals) and edit its
+// cosmetic profile, not spend sapphires or activate keys.
 function requireAuth(req, res, { allowWeb = false } = {}) {
   const token = extractToken(req);
   if (!token) { res.status(401).json({ error: 'No token' }); return null; }
@@ -262,6 +265,19 @@ function deviceMatches(req) {
   return String(provided) === String(d.hwid);
 }
 
+// Hardware only belongs to an account once its email is verified. An
+// unverified account holding `hwid` (typo'd address, mail stuck in spam) is
+// unbound so it can't lock the machine out of registering/logging in again;
+// its tokens die with it via the hwid claim check in tokenStillValid.
+// Returns false when a verified account owns this hardware.
+function freeHwidForClaim(hwid, claimantEmail) {
+  const holder = db.getEmailByHwid(hwid);
+  if (!holder || holder.email === claimantEmail) return true;
+  if (holder.email_verified === 1) return false;
+  db.rebindHwid(holder.email, `unbound:${holder.email}`);
+  return true;
+}
+
 function refreshUserStatus(user) {
   const now = Date.now();
   // STAFF is the only tier that's meant to never expire (internal accounts,
@@ -292,8 +308,8 @@ app.post('/api/register', authLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Password too short (min 8)' });
   if (db.getUserByEmail(email))
     return res.status(400).json({ error: 'User exists' });
-  if (db.getEmailByHwid(hwid))
-    return res.status(400).json({ error: 'Hardware already registered' });
+  if (String(hwid).startsWith('unbound:'))
+    return res.status(400).json({ error: 'Invalid hardware id' });
   let resolvedReferral = null;
   if (referral_code?.trim()) {
     const code = referral_code.trim().toUpperCase();
@@ -302,6 +318,9 @@ app.post('/api/register', authLimiter, async (req, res) => {
     resolvedReferral = code;
   }
   const hashedPassword = await bcrypt.hash(password, 10);
+  // After the await: another request may have claimed this hwid meanwhile.
+  if (!freeHwidForClaim(hwid, email))
+    return res.status(400).json({ error: 'Hardware already registered' });
   try {
     db.createUser({ email, password: hashedPassword, hwid, referred_by: resolvedReferral });
   } catch (e) {
@@ -342,8 +361,14 @@ app.post('/api/login', authLimiter, async (req, res) => {
   if (auth.error === 'locked') return res.status(429).json({ error: 'Too many failed attempts, try later' });
   if (auth.error === 'invalid') return res.status(400).json({ error: 'Wrong data' });
   if (auth.user.hwid !== hwid) {
-    if (email) noteLoginFail(email);
-    return res.status(403).json({ error: 'Hardware mismatch' });
+    // Unverified accounts aren't bound yet: follow the user to this machine.
+    const canRebind = auth.user.email_verified !== 1 && hwid && !String(hwid).startsWith('unbound:')
+      && freeHwidForClaim(hwid, auth.user.email);
+    if (!canRebind) {
+      if (email) noteLoginFail(email);
+      return res.status(403).json({ error: 'Hardware mismatch' });
+    }
+    db.rebindHwid(auth.user.email, hwid);
   }
   const token = jwt.sign({ email, hwid, tv: auth.user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
   res.json({ token });
@@ -522,7 +547,7 @@ app.post('/api/create-referral', authLimiter, (req, res) => {
 // tally). The referred account's email is half-masked — this is someone
 // else's account being surfaced to a third party.
 app.get('/api/referral-ledger', (req, res) => {
-  const user = requireAuth(req, res);
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   if (!user.is_promoter) return res.status(403).json({ error: 'Not a promoter account' });
   const items = db.getReferralPayouts(user.email).map((r) => ({
@@ -538,13 +563,115 @@ app.get('/api/referral-ledger', (req, res) => {
 // referred and whether that account verified yet (the point their flat
 // 25-sapphire bonus paid out) — no money figures, unlike the ledger above.
 app.get('/api/referral-history', (req, res) => {
-  const user = requireAuth(req, res);
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   const items = db.getReferredUsers(user.referral_code).map((u) => ({
     email_masked: maskEmail(u.email),
     verified: u.email_verified,
   }));
   res.json({ items });
+});
+
+// ── GGsel (seller.ggsel.com, Digiseller-style API) ───────────────────────────
+// A buyer gets a unique code after paying; /api/activate-key accepts it and
+// maps the purchased product to a reward via GGSEL_GOODS in .env, e.g.
+//   GGSEL_GOODS={"103260470":{"type":"sapphires","cycles":100},
+//                "123":{"type":"tier_upgrade","tier":"VIP","cycles":10}}
+// (same fields as /api/admin/add-key; tier cycles are 3-day CYCLE_TIMEs,
+// 10 = 30 days). Buying N units multiplies cycles by N.
+const GGSEL_API = 'https://seller.ggsel.com/api_sellers/api';
+const GGSEL_CODE_RE = /^[A-Za-z0-9]{8,32}$/;
+let ggselToken = null; // { token, exp }
+
+async function ggselFetch(pathAndQuery, init = {}) {
+  const r = await fetch(`${GGSEL_API}${pathAndQuery}`, {
+    ...init,
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', locale: 'ru', ...init.headers },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`GGsel ${pathAndQuery.split('?')[0]} HTTP ${r.status}`);
+  return r.json();
+}
+
+async function ggselAuth() {
+  if (ggselToken && ggselToken.exp - Date.now() > 60 * 60 * 1000) return ggselToken.token;
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const sign = crypto.createHash('sha256').update(process.env.GGSEL_API_KEY + timestamp).digest('hex');
+  const r = await ggselFetch('/apilogin', {
+    method: 'POST',
+    body: JSON.stringify({ seller_id: Number(process.env.GGSEL_SELLER_ID), timestamp, sign }),
+  });
+  if (!r || r.retval !== 0 || !r.token) throw new Error(`GGsel login failed: ${r && (r.desc || r.retval)}`);
+  ggselToken = { token: r.token, exp: Date.parse(r.valid_thru) || Date.now() + 2 * 60 * 60 * 1000 };
+  return ggselToken.token;
+}
+
+// Resolves a GGsel unique code to a synthetic key object, or null when the
+// code isn't a paid purchase of a product listed in GGSEL_GOODS.
+async function ggselKeyFromUniqueCode(code) {
+  if (!process.env.GGSEL_API_KEY || !process.env.GGSEL_SELLER_ID) return null;
+  let goods;
+  try { goods = JSON.parse(process.env.GGSEL_GOODS || '{}'); } catch { throw new Error('GGSEL_GOODS is not valid JSON'); }
+  const token = await ggselAuth();
+  const q = `?token=${encodeURIComponent(token)}`;
+  const uc = await ggselFetch(`/purchases/unique-code/${encodeURIComponent(code)}${q}`);
+  if (!uc || uc.retval !== 0 || !uc.inv) return null;
+  const reward = goods[String(uc.id_goods)];
+  if (!reward) {
+    console.warn(`[GGSEL] Товар ${uc.id_goods} (заказ ${uc.inv}) не описан в GGSEL_GOODS`);
+    return null;
+  }
+  // The unique code alone doesn't prove the order is still paid — a refunded
+  // order (invoice_state 5) keeps its code.
+  const info = await ggselFetch(`/purchase/info/${uc.inv}${q}`);
+  const state = info && info.content && info.content.invoice_state;
+  if (state !== 3 && state !== 4) {
+    console.warn(`[GGSEL] Заказ ${uc.inv} не оплачен (invoice_state=${state})`);
+    return null;
+  }
+  const qty = Math.max(1, parseInt(uc.cnt_goods, 10) || 1);
+  return {
+    code: `GGSEL:${uc.inv}`,
+    type: reward.type,
+    reward_type: null,
+    tier: reward.tier ? String(reward.tier).toUpperCase() : null,
+    cycles: (reward.cycles || 1) * qty,
+    used: false, used_by: [],
+    source: 'ggsel',
+  };
+}
+
+// Public price list for the launcher's Plans page: every GGSEL_GOODS lot with
+// its reward and GGsel's own RUB/USD prices (the USD one is what GGsel really
+// charges, so the launcher never does its own currency conversion).
+const SHOP_TTL = 60 * 60 * 1000;
+let shopCache = null; // { at, lots }
+app.get('/api/shop', async (_req, res) => {
+  if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return res.json({ lots: shopCache.lots });
+  try {
+    const goods = JSON.parse(process.env.GGSEL_GOODS || '{}');
+    const token = await ggselAuth();
+    const r = await ggselFetch(`/seller-goods?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      body: JSON.stringify({ id_seller: Number(process.env.GGSEL_SELLER_ID), rows: 100, page: 1, currency: 'RUB', lang: 'ru-RU', show_hidden: 0 }),
+    });
+    const lots = ((r && r.rows) || [])
+      .filter(row => goods[String(row.id_goods)])
+      .map(row => ({
+        id: row.id_goods,
+        url: `https://ggsel.net/catalog/product/${row.id_goods}`,
+        price_rub: Number(row.price_rur),
+        price_usd: Number(row.price_usd),
+        ...goods[String(row.id_goods)],
+      }));
+    shopCache = { at: Date.now(), lots };
+    res.json({ lots });
+  } catch (e) {
+    console.error('[SHOP]', e.message);
+    if (shopCache) return res.json({ lots: shopCache.lots });
+    res.status(502).json({ error: 'Shop unavailable' });
+  }
 });
 
 app.post('/api/activate-key', authLimiter, async (req, res) => {
@@ -559,7 +686,19 @@ app.post('/api/activate-key', authLimiter, async (req, res) => {
   }
   const key_code = String(raw).trim().toUpperCase();
   console.log(`[KEY] Активация: "${key_code}" для ${user.email}`);
-  const key = db.getKey(key_code);
+  let key = db.getKey(key_code);
+  if (!key && GGSEL_CODE_RE.test(String(raw).trim())) {
+    // Not one of our keys — maybe a GGsel purchase's unique code, entered in
+    // the same launcher field. Turned into a synthetic single-use key named
+    // after the GGsel order, so the keys table itself blocks a second redeem.
+    try {
+      key = await ggselKeyFromUniqueCode(String(raw).trim());
+    } catch (e) {
+      console.error('[GGSEL]', e.message);
+      return res.status(502).json({ error: 'GGsel check failed, try again later' });
+    }
+    if (key && db.getKey(key.code)) return res.status(400).json({ error: 'Key is expired or already used by you' });
+  }
   if (!key) return res.status(400).json({ error: 'Key not found in database' });
   const alreadyUsedByMe = Array.isArray(key.used_by) && key.used_by.includes(user.email);
   const isValid = key.type === 'multi_use' ? !alreadyUsedByMe : !key.used;
@@ -606,7 +745,7 @@ app.post('/api/activate-key', authLimiter, async (req, res) => {
   // referral_payouts so it shows up in that promoter's payout ledger.
   const REFERRAL_COMMISSION_RATE = 0.25;
   let payout = null;
-  if (reward === 'sapphires' && key.source === 'funpay' && user.referred_by) {
+  if (reward === 'sapphires' && (key.source === 'funpay' || key.source === 'ggsel') && user.referred_by) {
     const referrer = db.getUserByReferralCode(user.referred_by);
     if (referrer && referrer.is_promoter && referrer.email !== user.email) {
       const commission = Math.floor((key.cycles || 0) * REFERRAL_COMMISSION_RATE);
@@ -627,76 +766,24 @@ app.post('/api/activate-key', authLimiter, async (req, res) => {
   res.json({ message: 'Activated', tier: saved.tier, sapphires: saved.sapphires });
 });
 
-// In-app sapphire -> subscription exchange: flat 30 days regardless of tier.
-// Same stacking rule as activate-key's tier_upgrade (extends exp_date if
-// already at/above this rank and not expired, else starts fresh from now).
-const SAPPHIRE_TIER_COST = { vip: 159, pro: 299, max: 449 };
-const SAPPHIRE_TIER_REAL = { vip: 'VIP', pro: 'PRO', max: 'MAX' };
-const SAPPHIRE_REDEEM_DAYS = 30 * 24 * 60 * 60 * 1000;
-app.post('/api/redeem-sapphires', authLimiter, (req, res) => {
-  let user = requireAuth(req, res);
-  if (!user) return;
-  if (user.email_verified !== 1)
-    return res.status(403).json({ error: 'Email not verified' });
-  const wanted = String(req.body?.tier || '').toLowerCase();
-  const baseCost = SAPPHIRE_TIER_COST[wanted];
-  const tier     = SAPPHIRE_TIER_REAL[wanted];
-  if (!baseCost)
-    return res.status(400).json({ error: `Invalid tier. Valid: ${Object.keys(SAPPHIRE_TIER_COST).join(', ')}` });
-
-  // Optional one-time discount code (type: 'discount', "cycles" reused as
-  // the flat sapphire discount amount — same convention as the 'sapphires'
-  // key type). Checked and consumed atomically with the purchase itself, so
-  // a bad/used code fails the whole request before anything is charged.
-  let cost = baseCost;
-  let discountKey = null;
-  const rawCode = req.body?.discount_code;
-  if (rawCode && String(rawCode).trim()) {
-    const key = db.getKey(String(rawCode).trim());
-    if (!key || key.type !== 'discount' || key.used)
-      return res.status(400).json({ error: 'Промокод недействителен или уже использован' });
-    discountKey = key;
-    cost = Math.max(0, baseCost - (key.cycles || 0));
-  }
-
-  if ((user.sapphires || 0) < cost)
-    return res.status(400).json({ error: 'Not enough sapphires' });
-
-  user = { ...user };
-  user.sapphires -= cost;
-  const currentRank = TIER_RANK[user.tier] ?? 0;
-  const newRank     = TIER_RANK[tier]      ?? 0;
-  user.exp_date = (newRank >= currentRank && user.exp_date && user.exp_date > Date.now())
-    ? user.exp_date + SAPPHIRE_REDEEM_DAYS
-    : Date.now() + SAPPHIRE_REDEEM_DAYS;
-  user.tier = tier;
-
-  let saved;
-  if (discountKey) {
-    discountKey.used    = true;
-    discountKey.used_by = [...(discountKey.used_by || []), user.email];
-    saved = db.activateKeyTx(user, discountKey); // atomic user+key save, same helper activate-key uses
-  } else {
-    saved = db.saveUser(user);
-  }
-
-  console.log(`[SAPPHIRES] ${saved.email} обменял ${cost} сапфиров на ${tier}${discountKey ? ` (промо ${discountKey.code})` : ''}`);
-  res.json({
-    tier:         saved.tier,
-    sapphires:    saved.sapphires,
-    tier_expiry:  saved.exp_date ? new Date(saved.exp_date).toISOString() : null,
-    cost,
-  });
+// Plans are sold only for real money now (GGsel lots, redeemed through
+// /api/activate-key). Kept as a route so older launchers get a readable error.
+app.post('/api/redeem-sapphires', (_req, res) => {
+  res.status(410).json({ error: 'Тарифы теперь покупаются за рубли на GGsel — обнови лаунчер' });
 });
 
 // Sapphire-paid temporary access to a gated section, independent of tier and
 // activation quota (games:install skips confirm-activation for these — see
 // NovaLauncher's ipc_guard.rs "games:rent"). Prices mirror the section's
 // entry tier: adult (VIP+) cheapest, exclusive (MAX+) priciest.
+// days: 0 = bought forever — stored as a rental that never expires, so every
+// existing "expires_at > now" access check covers it with no schema change.
+const FOREVER_DAYS = 0;
+const FOREVER_AT = 253402300799000; // 9999-12-31
 const RENTAL_PRICES = {
-  adult:     { 14: 79,  30: 110 },
-  unique:    { 14: 169, 30: 250 },
-  exclusive: { 14: 209, 30: 320 },
+  adult:     { 14: 79,  30: 110, [FOREVER_DAYS]: 220 },
+  unique:    { 14: 169, 30: 250, [FOREVER_DAYS]: 549 },
+  exclusive: { 14: 209, 30: 320, [FOREVER_DAYS]: 999 },
 };
 let RENTAL_GAMES;
 const RENTAL_MS = 24 * 60 * 60 * 1000;
@@ -723,9 +810,11 @@ app.post('/api/rent-game', authLimiter, (req, res) => {
     return res.status(400).json({ error: 'Not enough sapphires' });
 
   const existing = db.getRental(user.email, gameId);
+  if (existing && existing.expires_at >= FOREVER_AT)
+    return res.status(400).json({ error: 'Game already owned forever' });
   const now = Date.now();
   const base = existing && existing.expires_at > now ? existing.expires_at : now;
-  const expiresAt = base + days * RENTAL_MS;
+  const expiresAt = days === FOREVER_DAYS ? FOREVER_AT : base + days * RENTAL_MS;
 
   user = { ...user, sapphires: user.sapphires - cost };
   const saved = db.rentGameTx(user, gameId, game.name, section, expiresAt);
@@ -735,7 +824,7 @@ app.post('/api/rent-game', authLimiter, (req, res) => {
 });
 
 app.get('/api/rentals', (req, res) => {
-  const user = requireAuth(req, res);
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   res.json({ rentals: db.getActiveRentals(user.email) });
 });
@@ -770,6 +859,73 @@ app.get('/api/user-status', (req, res) => {
       ? { id: discordLink.discord_id, linked_at: new Date(discordLink.linked_at).toISOString() }
       : null,
   });
+});
+
+// ── Profile customization ────────────────────────────────────────────────────
+// Every field is optional and independently nullable (null = back to default).
+// Avatars are uploaded as small data URLs (the launcher downsizes to 256px
+// before sending); the magic-byte check makes sure the bytes are really the
+// image type the prefix claims, since other clients render them.
+const AVATAR_MAX_CHARS = 200_000;
+const BANNER_GRADIENTS = 8;
+const IMAGE_MAGIC = {
+  png: (b) => b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47,
+  jpeg: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  webp: (b) => b.length > 12 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP',
+};
+
+function validateProfileField(field, value) {
+  if (value === null) return null;
+  if (typeof value !== 'string') throw new Error(`${field}: invalid value`);
+  switch (field) {
+    case 'nickname': {
+      const v = value.trim().replace(/\s+/g, ' ');
+      if (!/^[\p{L}\p{N}_ .-]{3,20}$/u.test(v)) {
+        throw new Error('Ник: 3–20 символов, буквы, цифры, пробел, _ . -');
+      }
+      return v;
+    }
+    case 'avatar': {
+      if (value.length > AVATAR_MAX_CHARS) throw new Error('Аватар слишком большой');
+      const m = value.match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
+      if (!m || !IMAGE_MAGIC[m[1]](Buffer.from(m[2], 'base64'))) throw new Error('Аватар: нужен PNG, JPEG или WebP');
+      return value;
+    }
+    case 'banner': {
+      const g = value.match(/^gradient:(\d{1,2})$/);
+      if (g && Number(g[1]) < BANNER_GRADIENTS) return value;
+      if (/^game:\d{1,12}$/.test(value)) return value;
+      throw new Error('banner: invalid value');
+    }
+    case 'accent':
+      if (/^#[0-9a-fA-F]{6}$/.test(value)) return value.toLowerCase();
+      throw new Error('accent: invalid value');
+  }
+}
+
+app.get('/api/profile', (req, res) => {
+  const user = requireAuth(req, res, { allowWeb: true });
+  if (!user) return;
+  res.json(db.getProfile(user.email));
+});
+
+// Cosmetic only (nickname/avatar/banner/accent), so the website may edit it
+// too — same validation and rate limit as the launcher.
+app.post('/api/profile', profileLimiter, (req, res) => {
+  const user = requireAuth(req, res, { allowWeb: true });
+  if (!user) return;
+  const next = { ...db.getProfile(user.email) };
+  try {
+    for (const field of ['nickname', 'avatar', 'banner', 'accent']) {
+      if (req.body && field in req.body) next[field] = validateProfileField(field, req.body[field]);
+    }
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  if (next.nickname && db.isNicknameTaken(next.nickname, user.email)) {
+    return res.status(409).json({ error: 'Этот ник уже занят' });
+  }
+  res.json(db.saveProfile(user.email, next));
 });
 
 // Daily-login sapphire streak: call once per app session/day. Idempotent —
@@ -812,8 +968,44 @@ app.post('/api/confirm-activation', (req, res) => {
   const { game_id, game_name } = req.body;
   if (game_id && game_name) {
     try { db.recordGameActivation(game_id, game_name); } catch {}
+    try { db.recordUserActivation(user.email, game_id, game_name); } catch {}
   }
   res.json({ success: true });
+});
+
+// Launcher → server mirror of the local library (nova_installed_games), so
+// the website profile shows the same games the launcher does — including
+// ones activated before per-account history existed. Launcher token only;
+// names come from the catalog, never from the client, and unknown ids drop.
+app.post('/api/sync-library', profileLimiter, (req, res) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const ids = req.body?.game_ids;
+  if (!Array.isArray(ids) || ids.length > 1000) return res.status(400).json({ error: 'game_ids must be an array (max 1000)' });
+  const seen = new Set();
+  const games = [];
+  for (const raw of ids) {
+    const id = String(raw);
+    if (seen.has(id) || !GAME_NAMES.has(id)) continue;
+    seen.add(id);
+    games.push({ id, name: GAME_NAMES.get(id) });
+  }
+  db.syncUserLibrary(user.email, games);
+  res.json({ synced: games.length });
+});
+
+// The caller's own activation history, newest first — read-only, so the web
+// profile may use it.
+app.get('/api/my-activations', (req, res) => {
+  const user = requireAuth(req, res, { allowWeb: true });
+  if (!user) return;
+  res.json({
+    items: db.getUserActivations(user.email).map((r) => ({
+      game_id: r.game_id,
+      game_name: r.game_name,
+      activated_at: new Date(r.activated_at).toISOString(),
+    })),
+  });
 });
 
 app.get('/api/top-games', (req, res) => {
@@ -914,10 +1106,14 @@ app.post('/api/admin/set-promoter', adminLimiter, (req, res) => {
 app.post('/api/admin/reload-games', adminLimiter, (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   try {
-    reloadGameData();
+    res.json({ success: true, counts: reloadGamesNow() });
   } catch (e) {
-    return res.status(500).json({ error: `Failed to reload games.js: ${e.message}` });
+    res.status(500).json({ error: `Failed to reload games.js: ${e.message}` });
   }
+});
+
+function reloadGamesNow() {
+  reloadGameData();
   const counts = {
     standard: standardGames.length,
     unique: uniqueGames.length,
@@ -932,8 +1128,8 @@ app.post('/api/admin/reload-games', adminLimiter, (req, res) => {
   // fetch itself (steamDescCache[id] !== undefined), so this is cheap.
   fetchSteamDescsBatch([...standardGames, ...uniqueGames, ...adultGames, ...exclusiveGames].map((g) => g.id))
     .catch((e) => console.error('[STEAM] post-reload prefetch failed:', e.message));
-  res.json({ success: true, counts });
-});
+  return counts;
+}
 
 // Shared shape for every Discord-bot-facing account payload (/lookup,
 // /whoami, link-confirm) — mirrors /api/user-status so the bot embed and the
@@ -960,8 +1156,12 @@ function discordAccountPayload(rawUser) {
   };
 }
 
+// All Discord-bot traffic (AI tickets, user panel, /lookup) comes from one IP,
+// so it can't share adminLimiter's 60/15min. Still secret-guarded per route.
+const discordBotLimiter = rateLimit({ windowMs: 15*60*1000, max: 1500, message: { error: 'Too many bot requests' } });
+
 // Read-only account lookup for the Discord support bot's /lookup command.
-app.get('/api/discord/lookup', adminLimiter, (req, res) => {
+app.get('/api/discord/lookup', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const email = normEmail(req.query.email);
   if (!email) return res.status(400).json({ error: 'Missing email' });
@@ -975,7 +1175,7 @@ app.get('/api/discord/lookup', adminLimiter, (req, res) => {
 // steps so the bot can never link an account it doesn't control the inbox
 // for, same trust model as password reset.
 const DISCORD_LINK_CODE_MS = 15 * 60 * 1000;
-app.post('/api/discord/link-request', adminLimiter, async (req, res) => {
+app.post('/api/discord/link-request', discordBotLimiter, async (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const discordId = String(req.body?.discord_id || '');
   const email = normEmail(req.body?.email);
@@ -998,7 +1198,7 @@ app.post('/api/discord/link-request', adminLimiter, async (req, res) => {
   res.json({ success: true });
 });
 
-app.post('/api/discord/link-confirm', adminLimiter, (req, res) => {
+app.post('/api/discord/link-confirm', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const discordId = String(req.body?.discord_id || '');
   const code = String(req.body?.code || '');
@@ -1014,7 +1214,7 @@ app.post('/api/discord/link-confirm', adminLimiter, (req, res) => {
   res.json(discordAccountPayload(user));
 });
 
-app.get('/api/discord/whoami', adminLimiter, (req, res) => {
+app.get('/api/discord/whoami', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const discordId = String(req.query.discord_id || '');
   if (!discordId) return res.status(400).json({ error: 'Missing discord_id' });
@@ -1025,12 +1225,206 @@ app.get('/api/discord/whoami', adminLimiter, (req, res) => {
   res.json(discordAccountPayload(user));
 });
 
-app.post('/api/discord/unlink', adminLimiter, (req, res) => {
+// User panel "Рефералы": the linked account's own referral history, or its
+// payout ledger for a promoter — same data as /api/referral-history and
+// /api/referral-ledger in the launcher, keyed by the linked Discord id.
+app.get('/api/discord/referrals', discordBotLimiter, (req, res) => {
+  if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
+  const email = db.getEmailByDiscordId(String(req.query.discord_id || ''));
+  const user = email && db.getUserByAnyEmail(email);
+  if (!user) return res.status(404).json({ error: 'Not linked' });
+  const base = { is_promoter: !!user.is_promoter, referral_code: user.referral_code ?? null };
+  if (user.is_promoter) {
+    return res.json({
+      ...base,
+      total_earned: db.getReferralEarnings(user.email),
+      payouts: db.getReferralPayouts(user.email, 25).map((r) => ({
+        email_masked: maskEmail(r.referred_email),
+        sapphires: r.sapphires,
+        commission: r.commission,
+        created_at: new Date(r.created_at).toISOString(),
+      })),
+    });
+  }
+  res.json({
+    ...base,
+    referred: db.getReferredUsers(user.referral_code).map((u) => ({
+      email_masked: maskEmail(u.email),
+      verified: u.email_verified,
+    })),
+  });
+});
+
+app.post('/api/discord/unlink', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const discordId = String(req.body?.discord_id || '');
   if (!discordId) return res.status(400).json({ error: 'Missing discord_id' });
   db.deleteDiscordLink(discordId);
   res.json({ success: true });
+});
+
+// ─── Discord admin panel (DiscordBot/lib/adminPanel.js) ─────────────────────
+// Its own credential, BOT_ADMIN_SECRET — neither ADMIN_SECRET nor the
+// read-only DISCORD_BOT_SECRET. It unlocks only the account/promo/games
+// actions below: never /plugins/sign or the updater manifest, so a leaked bot
+// token can't ship code to launchers. The bot restricts the panel to an
+// allowlist of Discord ids and passes the acting admin in x-bot-admin-actor.
+function isBotAdmin(req) {
+  const expected = process.env.BOT_ADMIN_SECRET;
+  if (!expected || expected.length < 32) return false;
+  return safeEqual(req.get('x-bot-admin-secret'), expected);
+}
+const botAdminLimiter = rateLimit({ windowMs: 15*60*1000, max: 300, message: { error: 'Too many admin requests' } });
+app.use('/api/bot-admin', botAdminLimiter, (req, res, next) => {
+  if (!isBotAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (req.method !== 'GET') {
+    console.log(`[BOT-ADMIN] ${req.path} by discord:${req.get('x-bot-admin-actor') || '?'}`, JSON.stringify(req.body));
+  }
+  next();
+});
+
+function botAdminUser(req, res) {
+  const email = normEmail(req.body?.email ?? req.query.email);
+  if (!email) { res.status(400).json({ error: 'Missing email' }); return null; }
+  const user = db.getUserByAnyEmail(email);
+  if (!user) { res.status(404).json({ error: 'Пользователь не найден' }); return null; }
+  return user;
+}
+
+function botAdminCard(user) {
+  return {
+    ...discordAccountPayload(user),
+    referred_by:     user.referred_by ?? null,
+    discord_id:      db.getDiscordLinkByEmail(user.email)?.discord_id ?? null,
+    rentals:         db.getActiveRentals(user.email).length,
+    promoter_earned: user.is_promoter ? db.getReferralEarnings(user.email) : null,
+  };
+}
+
+app.get('/api/bot-admin/user', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (user) res.json(botAdminCard(user));
+});
+
+app.post('/api/bot-admin/user/reset-limits', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  res.json(botAdminCard(db.saveUser({ ...user, activations_this_cycle: 0, last_cycle_start: Date.now() })));
+});
+
+app.post('/api/bot-admin/user/revoke', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  res.json(botAdminCard(db.saveUser({ ...user, token_version: (user.token_version ?? 0) + 1 })));
+});
+
+app.post('/api/bot-admin/user/sapphires', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  const delta = Number(req.body.delta);
+  if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > 100000)
+    return res.status(400).json({ error: 'Количество — целое число, не 0' });
+  const sapphires = Math.max(0, (user.sapphires || 0) + delta);
+  res.json(botAdminCard(db.saveUser({ ...user, sapphires })));
+});
+
+app.post('/api/bot-admin/user/tier', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  const tier = String(req.body.tier || '').toUpperCase();
+  const days = Number(req.body.days);
+  if (!['FREE', 'VIP', 'PRO', 'MAX'].includes(tier))
+    return res.status(400).json({ error: 'Тариф: FREE, VIP, PRO или MAX' });
+  if (tier !== 'FREE' && (!Number.isInteger(days) || days < 1 || days > 3650))
+    return res.status(400).json({ error: 'Дней: от 1 до 3650' });
+  const exp_date = tier === 'FREE' ? null : Date.now() + days * 24 * 60 * 60 * 1000;
+  res.json(botAdminCard(db.saveUser({ ...user, tier, exp_date })));
+});
+
+app.post('/api/bot-admin/user/promoter', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  res.json(botAdminCard(db.saveUser({ ...user, is_promoter: req.body.value ? 1 : 0 })));
+});
+
+app.post('/api/bot-admin/user/delete', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  const backup = db.deleteUser(user.email);
+  if (!backup) return res.status(404).json({ error: 'Пользователь не найден' });
+  const dir = path.join(__dirname, 'backups');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `deleted-user-${user.email}-${Date.now()}.json`);
+  fs.writeFileSync(file, JSON.stringify(backup, null, 2));
+  res.json({ success: true, email: user.email, backup: path.basename(file) });
+});
+
+// Promo code with a random, unguessable code. Sapphire keys made here are
+// source 'admin' (comp), so they never pay a promoter commission.
+app.post('/api/bot-admin/promo', (req, res) => {
+  const { reward, tier, amount, multi } = req.body || {};
+  const n = Number(amount);
+  let keyFields;
+  if (reward === 'tier_upgrade') {
+    const t = String(tier || '').toUpperCase();
+    if (!['VIP', 'PRO', 'MAX'].includes(t)) return res.status(400).json({ error: 'Тариф: VIP, PRO или MAX' });
+    if (!Number.isInteger(n) || n < 1 || n > 1000) return res.status(400).json({ error: 'Циклов (по 3 дня): от 1 до 1000' });
+    keyFields = { tier: t, cycles: n };
+  } else if (reward === 'sapphires') {
+    if (!Number.isInteger(n) || n < 1 || n > 100000) return res.status(400).json({ error: 'Сапфиров: от 1 до 100000' });
+    keyFields = { tier: null, cycles: n };
+  } else if (reward === 'plus_one' || reward === 'reset_cooldown') {
+    keyFields = { tier: null, cycles: 1 };
+  } else {
+    return res.status(400).json({ error: 'Неизвестный тип награды' });
+  }
+  const keyObj = {
+    code: `NOVA-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+    type: multi ? 'multi_use' : reward,
+    reward_type: multi ? reward : null,
+    ...keyFields,
+    used: false, used_by: [],
+    source: 'admin',
+  };
+  db.saveKey(keyObj);
+  res.json({ success: true, key: keyObj });
+});
+
+app.get('/api/bot-admin/promoters', (_req, res) => {
+  const promoters = db.getAllUsers().filter((u) => u.is_promoter).map((u) => ({
+    email: u.email,
+    referral_code: u.referral_code ?? null,
+    referred: db.countReferralUsers(u.referral_code),
+    earned: db.getReferralEarnings(u.email),
+  }));
+  res.json({ promoters });
+});
+
+app.get('/api/bot-admin/payouts', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  res.json({
+    email: user.email,
+    total: db.getReferralEarnings(user.email),
+    payouts: db.getReferralPayouts(user.email, 25),
+  });
+});
+
+app.post('/api/bot-admin/games/reload', (_req, res) => {
+  try {
+    res.json({ success: true, counts: reloadGamesNow() });
+  } catch (e) {
+    res.status(500).json({ error: `games.js не перечитался: ${e.message}` });
+  }
+});
+
+app.post('/api/bot-admin/announce', (req, res) => {
+  const { title, body } = req.body || {};
+  if (typeof title !== 'string' || !title.trim() || title.length > 200)
+    return res.status(400).json({ error: 'Заголовок обязателен (до 200 символов)' });
+  if (body != null && (typeof body !== 'string' || body.length > 4000))
+    return res.status(400).json({ error: 'Текст до 4000 символов' });
+  res.json(db.addNotification('post', title.trim(), (body || '').trim()));
 });
 
 // Загружаем уже известные описания из SQLite сразу при старте — без этого
@@ -1388,9 +1782,29 @@ app.post('/api/admin/update-manifest', adminLimiter, (req, res) => {
     signature: signature || '',
   };
   const manifestPath = path.join(__dirname, 'update-manifest.json');
+  let prevVersion = null;
+  try { prevVersion = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).version; } catch {}
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   console.log(`[UPDATE] Манифест обновлён до v${version}`);
+  // Re-posting the same version (e.g. to fix the signature) must not re-announce it.
+  if (prevVersion !== version) {
+    db.addNotification('update', `Nova Launcher v${version}`, manifest.notes);
+  }
   res.json({ success: true, manifest });
+});
+
+app.get('/api/notifications', (_req, res) => {
+  res.json(db.listNotifications());
+});
+
+app.post('/api/admin/notifications', adminLimiter, (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  const { title, body } = req.body || {};
+  if (typeof title !== 'string' || !title.trim() || title.length > 200)
+    return res.status(400).json({ error: 'title required (≤200 chars)' });
+  if (body != null && (typeof body !== 'string' || body.length > 4000))
+    return res.status(400).json({ error: 'body must be a string ≤4000 chars' });
+  res.json(db.addNotification('post', title.trim(), (body || '').trim()));
 });
 
 // Where the actual signed installer built by `tauri build` (with
@@ -1443,6 +1857,7 @@ app.get('/updater/:target/:arch/:currentVersion', (req, res) => {
 // steam_desc_cache table) without limit.
 const STEAM_DESC_CACHE_MAX = 20000;
 let KNOWN_APP_IDS;
+let GAME_NAMES = new Map();
 
 // Recomputes every derived structure above from games.js — called once at
 // startup and again by /api/admin/reload-games, so scripts/add-game.mjs's
@@ -1464,6 +1879,7 @@ function reloadGameData() {
     }
   }
   DEPOT_OWNER = depotOwner;
+  GAME_NAMES = new Map([...standardGames, ...uniqueGames, ...adultGames, ...exclusiveGames].map(g => [String(g.id), g.name]));
   KNOWN_APP_IDS = new Set([...standardGames, ...uniqueGames, ...adultGames, ...exclusiveGames].map(g => String(g.id)));
 }
 reloadGameData();
@@ -1502,6 +1918,36 @@ app.get('/api/steam-desc/:appId', async (req, res) => {
     steamDescCache[appId] = null;
     return res.json({ description: null });
   }
+});
+
+// Last step of the website's cover fallback chain. Newer games keep their
+// header art under a per-upload hash that can't be guessed from the app id,
+// so ask Steam once and redirect the <img> there. Known catalog ids only, so
+// this can't be used as an open Steam proxy; in-memory cache is bounded by
+// the catalog size.
+const steamArtCache = new Map(); // appId -> url | null
+app.get('/api/steam-art/:appId', async (req, res) => {
+  res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  const appId = String(parseInt(req.params.appId, 10));
+  if (!KNOWN_APP_IDS.has(appId)) return res.status(404).end();
+  if (!steamArtCache.has(appId)) {
+    let url = null;
+    try {
+      const r = await fetch(`https://store.steampowered.com/api/appdetails?appids=${appId}&filters=basic`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+        signal: AbortSignal.timeout(8000),
+      });
+      const img = (await r.json())?.[appId]?.data?.header_image;
+      if (typeof img === 'string' && /^https:\/\/[a-z0-9.-]+\.steamstatic\.com\//.test(img)) url = img;
+    } catch {
+      return res.status(502).end(); // transient — don't cache
+    }
+    steamArtCache.set(appId, url);
+  }
+  const url = steamArtCache.get(appId);
+  if (!url) return res.status(404).end();
+  res.set('Cache-Control', 'public, max-age=86400');
+  res.redirect(302, url);
 });
 
 app.get('/plugins/public-key', (_req, res) => {

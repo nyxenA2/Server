@@ -38,6 +38,16 @@ db.exec(`
   );
   -- Persisted versions of what used to be plain in-memory Maps in server.js — they survive
   -- restarts/crashes now, and would stay consistent if the server is ever run as >1 process.
+  -- Per-account activation history, so the website profile can list which
+  -- games this account activated (the launcher only keeps that locally).
+  -- Only covers activations made after this table existed.
+  CREATE TABLE IF NOT EXISTS user_activations (
+    email        TEXT NOT NULL,
+    game_id      TEXT NOT NULL,
+    game_name    TEXT NOT NULL,
+    activated_at INTEGER NOT NULL,
+    PRIMARY KEY (email, game_id)
+  );
   CREATE TABLE IF NOT EXISTS login_fails (
     email TEXT PRIMARY KEY,
     count INTEGER NOT NULL DEFAULT 0,
@@ -97,6 +107,19 @@ db.exec(`
     created_at     INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_referral_payouts_referrer ON referral_payouts(referrer_email, created_at DESC);
+
+  -- Launcher profile customization (/api/profile). nickname_lc keeps
+  -- nicknames unique regardless of case. avatar is 'preset:<n>' or a small
+  -- data:image URL, banner is 'gradient:<n>' or 'game:<appid>'.
+  CREATE TABLE IF NOT EXISTS profiles (
+    email       TEXT PRIMARY KEY,
+    nickname    TEXT,
+    nickname_lc TEXT UNIQUE,
+    avatar      TEXT,
+    banner      TEXT,
+    accent      TEXT,
+    updated_at  INTEGER NOT NULL
+  );
 `);
 
 try { db.exec(`ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0`); } catch {}
@@ -276,6 +299,16 @@ function saveUser(userObj) {
   return merged;
 }
 
+// Moves an account to another hwid, dropping its old index entry (saveUser
+// only ever adds one). Used for accounts that haven't verified their email
+// yet: those don't own their hardware until they do.
+function rebindHwid(email, hwid) {
+  const user = userCache.get(email);
+  if (!user) return null;
+  hwidIndex.delete(user.hwid);
+  return saveUser({ ...user, hwid });
+}
+
 function createUser(data) {
   if (userCache.has(data.email)) throw new Error('EMAIL_EXISTS');
   if (hwidIndex.has(data.hwid))  throw new Error('HWID_EXISTS');
@@ -343,6 +376,31 @@ function countReferralUsers(referralCode) {
 }
 
 function getAllUsers() { return Array.from(userCache.values()); }
+
+// Hard-deletes an account and everything keyed by its email, returning the
+// removed rows so the caller can write a backup first. referral_payouts is
+// kept on purpose — it's a promoter's money ledger, not the user's data.
+const deleteUserTx = db.transaction((email) => {
+  const backup = {
+    user:          db.prepare('SELECT * FROM users WHERE email = ?').get(email),
+    profile:       db.prepare('SELECT * FROM profiles WHERE email = ?').get(email) ?? null,
+    rentals:       db.prepare('SELECT * FROM game_rentals WHERE email = ?').all(email),
+    discord_links: db.prepare('SELECT * FROM discord_links WHERE email = ?').all(email),
+  };
+  if (!backup.user) return null;
+  for (const table of ['users', 'profiles', 'game_rentals', 'user_activations', 'discord_links', 'discord_link_codes', 'login_fails', 'code_fails']) {
+    db.prepare(`DELETE FROM ${table} WHERE email = ?`).run(email);
+  }
+  return backup;
+});
+
+function deleteUser(email) {
+  const backup = deleteUserTx(email);
+  if (!backup) return null;
+  userCache.delete(email);
+  hwidIndex.delete(backup.user.hwid);
+  return backup;
+}
 
 function resetAllActivationCycles() {
   const now = Date.now();
@@ -492,6 +550,34 @@ function recordGameActivation(gameId, gameName) {
   `).run(String(gameId), String(gameName));
 }
 
+function recordUserActivation(email, gameId, gameName) {
+  db.prepare(`
+    INSERT INTO user_activations (email, game_id, game_name, activated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(email, game_id) DO UPDATE SET game_name = excluded.game_name, activated_at = excluded.activated_at
+  `).run(email, String(gameId), String(gameName), Date.now());
+}
+
+// Mirrors the launcher's local library (oldest first) into user_activations:
+// games no longer in it are dropped, new ones are added after the existing
+// ones, already-known ones keep their original date.
+const syncUserLibraryTx = db.transaction((email, games) => {
+  const keep = new Set(games.map((g) => g.id));
+  const existing = db.prepare('SELECT game_id FROM user_activations WHERE email = ?').all(email);
+  const del = db.prepare('DELETE FROM user_activations WHERE email = ? AND game_id = ?');
+  for (const r of existing) if (!keep.has(r.game_id)) del.run(email, r.game_id);
+  const ins = db.prepare(`
+    INSERT INTO user_activations (email, game_id, game_name, activated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(email, game_id) DO UPDATE SET game_name = excluded.game_name
+  `);
+  const base = Date.now() - games.length;
+  games.forEach((g, i) => ins.run(email, g.id, g.name, base + i));
+});
+function syncUserLibrary(email, games) { syncUserLibraryTx(email, games); }
+
+function getUserActivations(email, limit = 100) {
+  return db.prepare('SELECT game_id, game_name, activated_at FROM user_activations WHERE email = ? ORDER BY activated_at DESC LIMIT ?').all(email, limit);
+}
+
 function getTopGames(limit = 5) {
   return db.prepare('SELECT game_id, game_name, count FROM game_activations ORDER BY count DESC LIMIT ?').all(limit);
 }
@@ -639,6 +725,34 @@ function getEmailByDiscordId(discordId) { return stmtGetDiscordLink.get(discordI
 function getDiscordLinkByEmail(email) { return stmtGetDiscordLinkByEmail.get(email) ?? null; }
 function deleteDiscordLink(discordId) { stmtDeleteDiscordLink.run(discordId); }
 
+const stmtGetProfile = db.prepare('SELECT nickname, avatar, banner, accent FROM profiles WHERE email = ?');
+const stmtGetProfileByNick = db.prepare('SELECT email FROM profiles WHERE nickname_lc = ?');
+const stmtUpsertProfile = db.prepare(`
+  INSERT INTO profiles (email, nickname, nickname_lc, avatar, banner, accent, updated_at)
+  VALUES (@email, @nickname, @nickname_lc, @avatar, @banner, @accent, @updated_at)
+  ON CONFLICT(email) DO UPDATE SET nickname = excluded.nickname, nickname_lc = excluded.nickname_lc,
+    avatar = excluded.avatar, banner = excluded.banner, accent = excluded.accent, updated_at = excluded.updated_at
+`);
+
+const EMPTY_PROFILE = { nickname: null, avatar: null, banner: null, accent: null };
+function getProfile(email) { return stmtGetProfile.get(email) ?? { ...EMPTY_PROFILE }; }
+function isNicknameTaken(nickname, exceptEmail) {
+  const row = stmtGetProfileByNick.get(nickname.toLowerCase());
+  return !!row && row.email !== exceptEmail;
+}
+function saveProfile(email, p) {
+  stmtUpsertProfile.run({
+    email,
+    nickname: p.nickname,
+    nickname_lc: p.nickname ? p.nickname.toLowerCase() : null,
+    avatar: p.avatar,
+    banner: p.banner,
+    accent: p.accent,
+    updated_at: Date.now(),
+  });
+  return getProfile(email);
+}
+
 function getAllSteamDescs() {
   const out = {};
   for (const row of stmtGetAllSteamDescs.all()) out[row.game_id] = row.description;
@@ -648,17 +762,39 @@ function saveSteamDesc(gameId, description) {
   stmtUpsertSteamDesc.run({ game_id: String(gameId), description, updated_at: Date.now() });
 }
 
+// Launcher "Notifications" feed + the Discord bot's announcement source
+// (the bot polls /api/notifications and posts anything newer than it has seen).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS notifications (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    body       TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+  );
+`);
+const stmtInsertNotification = db.prepare('INSERT INTO notifications (kind, title, body, created_at) VALUES (?, ?, ?, ?)');
+const stmtListNotifications = db.prepare('SELECT id, kind, title, body, created_at FROM notifications ORDER BY id DESC LIMIT ?');
+function addNotification(kind, title, body) {
+  const created_at = Date.now();
+  const { lastInsertRowid } = stmtInsertNotification.run(kind, title, body, created_at);
+  return { id: Number(lastInsertRowid), kind, title, body, created_at };
+}
+function listNotifications(limit = 50) { return stmtListNotifications.all(limit); }
+
 module.exports = {
   init,
-  getUserByEmail, getUserByAnyEmail, getEmailByHwid, getUserByReferralCode, isReferralCodeTaken,
-  saveUser, createUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
+  addNotification, listNotifications,
+  getUserByEmail, getUserByAnyEmail, getEmailByHwid, rebindHwid, getUserByReferralCode, isReferralCodeTaken,
+  saveUser, createUser, deleteUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
   getKey, saveKey, getAllKeys, activateKeyTx,
   getReferralPayouts, getReferralEarnings,
-  recordGameActivation, getTopGames,
+  recordGameActivation, recordUserActivation, getUserActivations, syncUserLibrary, getTopGames,
   loginLocked, noteLoginFail, clearLoginFail,
   noteCodeFail, clearCodeFail,
   isDownloadTokenUsed, markDownloadTokenUsed, pruneExpiredDownloadTokens,
   getAllSteamDescs, saveSteamDesc,
+  getProfile, saveProfile, isNicknameTaken,
   getRental, getActiveRentals, rentGameTx,
   upsertLinkCode, getLinkCode, deleteLinkCode,
   upsertDiscordLink, getEmailByDiscordId, getDiscordLinkByEmail, deleteDiscordLink,

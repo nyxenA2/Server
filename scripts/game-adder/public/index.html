@@ -221,6 +221,9 @@ function addRow(r) {
     opt.value = c; opt.textContent = c;
     catSelect.appendChild(opt);
   }
+  // Auto-picked from Steam (price/18+/DRM); still overridable by hand.
+  if (r.suggestedCategory) catSelect.value = r.suggestedCategory;
+  catSelect.title = r.categoryReason || '';
 
   const onlineCheck = document.createElement('input');
   onlineCheck.type = 'checkbox';
@@ -239,6 +242,7 @@ function addRow(r) {
   td2.innerHTML = `<div>${escapeHtml(r.filename)}</div><div class="mono">appid ${r.appId}</div>` +
     (r.dupe ? `<div class="note"><span class="badge err">дубликат</span> уже есть как "${escapeHtml(r.dupe.name)}"</div>` : '') +
     (r.collisions?.length ? `<div class="note"><span class="badge warn">коллизия</span> depot уже у "${escapeHtml(r.collisions[0].ownerName)}"</div>` : '') +
+    (r.categoryReason ? `<div class="note">раздел: ${escapeHtml(r.suggestedCategory || 'выбери вручную')} — ${escapeHtml(r.categoryReason)}</div>` : '') +
     (r.warnings?.length ? `<div class="note">${escapeHtml(r.warnings.join('; '))}</div>` : '');
   const td3 = document.createElement('td'); td3.appendChild(nameInput);
   const td4 = document.createElement('td'); td4.appendChild(catSelect);

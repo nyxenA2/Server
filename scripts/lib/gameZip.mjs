@@ -81,10 +81,77 @@ export function extractAndParseZip(zipPath) {
   return { extractDir, appId, luaFile, manifestFiles, depots, warnings };
 }
 
-export async function fetchSteamName(appId) {
-  const resp = await fetch(`https://store.steampowered.com/api/appdetails?appids=${appId}`);
-  const json = await resp.json().catch(() => null);
-  return json?.[appId]?.data?.name ?? null;
+// Steam content_descriptors ids that mean explicit sexual content
+// (3 = Adult Only Sexual Content, 4 = Frequent Nudity or Sexual Content).
+// 1 ("Some Nudity") is deliberately left out — that's The Witcher, not hentai.
+const ADULT_DESCRIPTORS = [3, 4];
+// Anti-tamper protection that makes a game "exclusive", matched
+// case-insensitively against PCGamingWiki DRM notes and Steam's drm_notice.
+const EXCLUSIVE_PROTECTION = ['Denuvo', 'VMProtect', 'Arxan', 'Themida'];
+// Developers/publishers whose games are always exclusive, overriding every
+// other rule (18+, price, missing price). Substring match, case-insensitive.
+const ALWAYS_EXCLUSIVE_STUDIOS = ['Rockstar'];
+// Full (pre-discount) USD price at or below which a game is standard, in cents.
+const STANDARD_MAX_CENTS = 1499;
+
+/// Picks a section from a Steam appdetails `data` object plus the anti-tamper
+/// names currently on the game (`protection`, from fetchProtection). First
+/// match wins: always-exclusive studio > adult > exclusive (protection only — never price) >
+/// standard (free or <= $14.99) > unique. Returns { category, reason };
+/// category null when Steam gave nothing to decide on (delisted/unreleased).
+export function classifyGame(data, protection = []) {
+  if (!data) return { category: null, reason: 'нет данных Steam' };
+  const studio = [...(data.developers ?? []), ...(data.publishers ?? [])].find((name) =>
+    ALWAYS_EXCLUSIVE_STUDIOS.some((st) => name.toLowerCase().includes(st.toLowerCase()))
+  );
+  if (studio) return { category: 'exclusive', reason: `студия: ${studio}` };
+  const descriptors = data.content_descriptors?.ids ?? [];
+  if (descriptors.some((id) => ADULT_DESCRIPTORS.includes(id)))
+    return { category: 'adult', reason: `контент 18+ (descriptors ${descriptors.join(',')})` };
+  const drm = data.drm_notice ?? '';
+  const found = [...new Set([...protection, ...EXCLUSIVE_PROTECTION.filter((p) => drm.toLowerCase().includes(p.toLowerCase()))])];
+  if (found.length) return { category: 'exclusive', reason: `защита: ${found.join(', ')}` };
+  if (data.is_free) return { category: 'standard', reason: 'бесплатная' };
+  const cents = data.price_overview?.initial;
+  if (typeof cents !== 'number') return { category: null, reason: 'нет цены в Steam' };
+  const price = `$${(cents / 100).toFixed(2)}`;
+  return cents <= STANDARD_MAX_CENTS
+    ? { category: 'standard', reason: `цена ${price}` }
+    : { category: 'unique', reason: `цена ${price}, защиты нет` };
+}
+
+/// Anti-tamper currently on the game per PCGamingWiki (Steam's drm_notice is
+/// often missing — Hogwarts Legacy has it, plenty of Denuvo games don't).
+/// Lines saying the DRM was removed are skipped: RE4 dropped Denuvo in 2026.
+/// [] when the game has no wiki page or the wiki is unreachable.
+export async function fetchProtection(appId) {
+  const headers = { 'User-Agent': 'NovaGameAdder/1.0' };
+  try {
+    const redirect = await fetch(`https://www.pcgamingwiki.com/api/appid.php?appid=${appId}`, { headers, redirect: 'manual' });
+    const page = redirect.headers.get('location')?.match(/\/wiki\/([^?#]+)/)?.[1];
+    if (!page) return [];
+    const resp = await fetch(
+      `https://www.pcgamingwiki.com/w/api.php?action=parse&format=json&prop=wikitext&page=${page}`,
+      { headers }
+    );
+    const wikitext = (await resp.json())?.parse?.wikitext?.['*'] ?? '';
+    const lines = wikitext
+      .split('\n')
+      .filter((l) => /\{\{DRM\||Availability\/row/i.test(l) && !/removed/i.test(l));
+    return EXCLUSIVE_PROTECTION.filter((p) => lines.some((l) => l.toLowerCase().includes(p.toLowerCase())));
+  } catch {
+    return [];
+  }
+}
+
+/// Steam appdetails + PCGamingWiki → { name, category, reason }. cc=us so prices are USD.
+export async function fetchSteamInfo(appId) {
+  const [json, protection] = await Promise.all([
+    fetch(`https://store.steampowered.com/api/appdetails?appids=${appId}&cc=us`).then((r) => r.json()).catch(() => null),
+    fetchProtection(appId),
+  ]);
+  const data = json?.[appId]?.success ? json[appId].data : null;
+  return { name: data?.name ?? null, ...classifyGame(data, protection) };
 }
 
 /// Fresh read of games.js every time — a batch run adding several games in

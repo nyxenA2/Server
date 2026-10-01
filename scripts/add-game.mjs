@@ -8,12 +8,13 @@
 // pipeline including deploy: scripts/game-adder/.
 //
 // Usage:
-//   node scripts/add-game.mjs "How to Fish-4001890(tg@steam_tools).zip" --category=standard
+//   node scripts/add-game.mjs "How to Fish-4001890(tg@steam_tools).zip"   (category auto-picked from Steam)
+//   node scripts/add-game.mjs game.zip --category=standard
 //   node scripts/add-game.mjs game.zip --category=exclusive --online=true --name="Custom Name"
 //   ... --force   (proceed even if a depot id collides with another game)
 
 import {
-  extractAndParseZip, fetchSteamName, loadGamesData, checkConflicts,
+  extractAndParseZip, fetchSteamInfo, loadGamesData, checkConflicts,
   insertGameEntry, stageFiles, cleanupExtractDir, CATEGORY_ARRAY,
 } from './lib/gameZip.mjs';
 
@@ -38,10 +39,10 @@ function fail(msg) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const zipPath = args._[0];
-  if (!zipPath) fail('usage: node scripts/add-game.mjs <zip> --category=<standard|unique|adult|exclusive> [--online=true] [--name="..."] [--force]');
+  if (!zipPath) fail('usage: node scripts/add-game.mjs <zip> [--category=<standard|unique|adult|exclusive>] [--online=true] [--name="..."] [--force]');
 
-  const category = args.category;
-  if (!CATEGORY_ARRAY[category]) fail(`--category required, one of: ${Object.keys(CATEGORY_ARRAY).join(', ')}`);
+  if (args.category !== undefined && !CATEGORY_ARRAY[args.category])
+    fail(`--category must be one of: ${Object.keys(CATEGORY_ARRAY).join(', ')} (or omit it to auto-pick from Steam)`);
   const online = args.online === true || args.online === 'true';
   const force = !!args.force;
 
@@ -51,10 +52,17 @@ async function main() {
 
   try {
     let name = typeof args.name === 'string' ? args.name : null;
-    if (!name) {
-      console.log(`[add-game] fetching name for appid ${appId} from Steam...`);
-      name = await fetchSteamName(appId);
+    let category = args.category;
+    if (!name || !category) {
+      console.log(`[add-game] fetching appid ${appId} from Steam...`);
+      const info = await fetchSteamInfo(appId);
+      if (!name) name = info.name;
       if (!name) fail(`couldn't fetch a name from Steam for appid ${appId} — pass --name="..." explicitly`);
+      if (!category) {
+        if (!info.category) fail(`couldn't auto-pick a category (${info.reason}) — pass --category=... explicitly`);
+        category = info.category;
+        console.log(`[add-game] auto category: ${category} (${info.reason})`);
+      }
     }
 
     const { dupeGame, collisions } = checkConflicts(appId, depots, loadGamesData());
