@@ -1,0 +1,150 @@
+// P2P lobby rooms + WebRTC signaling (SDP/ICE relay) + TURN credentials.
+// Mounted from server.js next to friends.js and reuses its SSE stream
+// (/api/events): room changes and signaling arrive as events, the client
+// answers with plain POSTs. Rooms live in process memory only — a restart
+// empties them and clients simply re-create (same trade-off as presence).
+//
+// Identity outward is the nickname only; emails never leave the server.
+const crypto    = require('crypto');
+const rateLimit = require('express-rate-limit');
+
+const MAX_ROOMS        = 500;
+const MAX_ROOM_PLAYERS = 16;
+const MAX_SIGNAL_BYTES = 8 * 1024;
+const KINDS            = new Set(['offer', 'answer', 'ice', 'hello']); // hello: "my answer side is up, (re)send your offer"
+const TURN_TTL_S       = 3600;
+
+module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, friends, gameName }) {
+  const { send, statusOf } = friends;
+  const rooms = new Map(); // id -> { id, appId, name, host, max, members:Set<email>, slots:Map<email,1..16>, createdAt }
+  const roomOf = new Map(); // email -> roomId
+
+  const nickOf = (email) => db.getProfile(email).nickname;
+  const view = (r) => ({
+    id: r.id, appId: r.appId, game: gameName(r.appId), name: r.name,
+    host: nickOf(r.host), players: r.members.size, max: r.max,
+    members: [...r.members].map(nickOf),
+    // Stable per-member slot = last octet of the virtual LAN address (10.77.0.<slot>).
+    slots: Object.fromEntries([...r.members].map((m) => [nickOf(m), r.slots.get(m)])),
+  });
+  const freeSlot = (r) => { const used = new Set(r.slots.values()); let n = 1; while (used.has(n)) n++; return n; };
+  const broadcast = (r, event, except) => { for (const m of r.members) if (m !== except) send(m, event); };
+
+  // Host leaving closes the room: the P2P mesh is keyed on the host, so
+  // handing the room to someone else would leave guests dialing a ghost.
+  function leave(email) {
+    const r = rooms.get(roomOf.get(email));
+    roomOf.delete(email);
+    if (!r) return;
+    r.members.delete(email);
+    r.slots.delete(email);
+    if (r.host === email) {
+      for (const m of r.members) roomOf.delete(m);
+      for (const m of [...r.members, email]) send(m, { type: 'room_closed', roomId: r.id }); // incl. the host's own helper
+      rooms.delete(r.id);
+      return;
+    }
+    if (!r.members.size) { rooms.delete(r.id); return; }
+    broadcast(r, { type: 'room', room: view(r), left: nickOf(email) });
+  }
+
+  const roomLimiter   = rateLimit({ windowMs: 10 * 60 * 1000, max: 60,  message: { error: 'Слишком много действий, попробуй позже' } });
+  const signalLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 1200, message: { error: 'Слишком много сигналов, попробуй позже' } });
+
+  app.get('/api/rooms', (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const appId = req.query.appId ? String(req.query.appId) : null;
+    res.json({ rooms: [...rooms.values()].filter((r) => !appId || r.appId === appId).map(view) });
+  });
+
+  // The caller's own room (launcher restart / second device), or null.
+  app.get('/api/rooms/me', (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const r = rooms.get(roomOf.get(user.email));
+    res.json({ room: r ? view(r) : null });
+  });
+
+  app.post('/api/rooms', roomLimiter, (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const appId = String(req.body?.appId ?? '');
+    if (!gameName(appId)) return res.status(400).json({ error: 'Неизвестная игра' });
+    if (!nickOf(user.email)) return res.status(400).json({ error: 'Сначала задай ник в профиле' });
+    if (rooms.size >= MAX_ROOMS) return res.status(503).json({ error: 'Слишком много комнат' });
+    const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 40) : `${nickOf(user.email)}`;
+    const max = Math.min(Math.max(Number(req.body?.max) || 4, 2), MAX_ROOM_PLAYERS);
+    leave(user.email); // one room per account
+    const r = { id: crypto.randomBytes(4).toString('hex'), appId, name, host: user.email, max, members: new Set([user.email]), slots: new Map([[user.email, 1]]), createdAt: Date.now() };
+    rooms.set(r.id, r);
+    roomOf.set(user.email, r.id);
+    res.json({ room: view(r) });
+  });
+
+  app.post('/api/rooms/:id/join', roomLimiter, (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const r = rooms.get(req.params.id);
+    if (!r) return res.status(404).json({ error: 'Комната не найдена' });
+    if (!nickOf(user.email)) return res.status(400).json({ error: 'Сначала задай ник в профиле' });
+    if (r.members.has(user.email)) return res.json({ room: view(r) });
+    if (r.members.size >= r.max) return res.status(409).json({ error: 'Комната заполнена' });
+    leave(user.email);
+    r.slots.set(user.email, freeSlot(r));
+    r.members.add(user.email);
+    roomOf.set(user.email, r.id);
+    broadcast(r, { type: 'room', room: view(r), joined: nickOf(user.email) }, user.email);
+    res.json({ room: view(r) });
+  });
+
+  app.post('/api/rooms/leave', roomLimiter, (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    leave(user.email);
+    res.json({ success: true });
+  });
+
+  // SDP / ICE relay. Only between members of the sender's own room.
+  app.post('/api/rooms/signal', signalLimiter, (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const r = rooms.get(roomOf.get(user.email));
+    if (!r) return res.status(409).json({ error: 'Ты не в комнате' });
+    const { to, kind, data } = req.body ?? {};
+    if (!KINDS.has(kind) || typeof to !== 'string') return res.status(400).json({ error: 'kind: offer | answer | ice | hello, to: ник' });
+    if (JSON.stringify(data ?? null).length > MAX_SIGNAL_BYTES) return res.status(413).json({ error: 'Слишком большой сигнал' });
+    const target = [...r.members].find((m) => m !== user.email && nickOf(m) === to);
+    if (!target) return res.status(404).json({ error: 'Игрока нет в комнате' });
+    send(target, { type: 'signal', roomId: r.id, from: nickOf(user.email), kind, data });
+    res.json({ success: true });
+  });
+
+  // Ephemeral coturn credentials (use-auth-secret). Empty list of TURN
+  // servers until TURN_SECRET is configured — clients then rely on STUN and
+  // the UDP relay from friends.js.
+  app.get('/api/rooms/ice', (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const host = process.env.TURN_HOST || 'api.grimunlocked.cc';
+    const iceServers = [{ urls: `stun:${host}:3478` }];
+    const secret = process.env.TURN_SECRET;
+    if (secret) {
+      const username = `${Math.floor(Date.now() / 1000) + TURN_TTL_S}:${crypto.createHash('sha256').update(user.email).digest('hex').slice(0, 16)}`;
+      const credential = crypto.createHmac('sha1', secret).update(username).digest('base64');
+      iceServers.push({ urls: [`turn:${host}:3478?transport=udp`, `turn:${host}:3478?transport=tcp`], username, credential });
+    }
+    res.json({ ttl: TURN_TTL_S, iceServers });
+  });
+
+  // Polled by the Discord bot (the VPS can't reach Discord, so the bot pulls).
+  app.get('/api/discord/rooms', (req, res) => {
+    if (!isDiscordBot(req)) return res.status(403).json({ error: 'forbidden' });
+    res.json({ rooms: [...rooms.values()].map(view) });
+  });
+
+  // Members whose launcher vanished (presence expired) drop out of their room.
+  setInterval(() => {
+    for (const email of [...roomOf.keys()]) if (statusOf(email) === 'offline') leave(email);
+  }, 15 * 1000).unref();
+};

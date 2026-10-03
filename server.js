@@ -15,7 +15,7 @@ const db = require('./db');
 // Populated by reloadGameData() below (called once at startup, and again by
 // /api/admin/reload-games) — `let`, not `const`, specifically so a game
 // added via scripts/add-game.mjs shows up without a full pm2 restart.
-let standardGames, uniqueGames, adultGames, exclusiveGames;
+let standardGames, uniqueGames, adultGames, exclusiveGames, mods;
 
 const PORT       = process.env.PORT || 3000;
 
@@ -505,12 +505,13 @@ app.post('/api/verify-email', codeLimiter, async (req, res) => {
   // machines"). REFERRAL_CAP bounds the payout even if someone automates
   // real inboxes (disposable-mail services etc.) past that friction.
   const REFERRAL_CAP = 50;
+  const REFERRAL_BONUS = 100; // mirrors ReferralBonusModal in the launcher's ProfilePage.tsx
   if (wasFirstVerification && user.referred_by) {
     const referrer = db.getUserByReferralCode(user.referred_by);
     // Promoters don't get this flat bonus — they earn a purchase commission
     // instead (activate-key below), tracked in referral_payouts.
     if (referrer && !referrer.is_promoter && db.countReferralUsers(user.referred_by) <= REFERRAL_CAP) {
-      db.addSapphires(referrer.email, 25);
+      db.addSapphires(referrer.email, REFERRAL_BONUS);
     }
     // Welcome bonus for the account that entered the code — the sign-up
     // screen promises 25 sapphires for having a referral code, paid out on
@@ -542,7 +543,7 @@ app.post('/api/create-referral', authLimiter, (req, res) => {
 });
 
 // Payout ledger — promoters only. Every sapphire promo code (100/250/500) a
-// referred account redeemed, with the 25% commission this account earned
+// referred account redeemed, with the 55% ruble commission this account earned
 // from it (paid out manually at month's end — this is just the running
 // tally). The referred account's email is half-masked — this is someone
 // else's account being surfaced to a third party.
@@ -561,7 +562,7 @@ app.get('/api/referral-ledger', (req, res) => {
 
 // "История приглашений" — regular (non-promoter) referrers. Who they
 // referred and whether that account verified yet (the point their flat
-// 25-sapphire bonus paid out) — no money figures, unlike the ledger above.
+// 100-sapphire bonus paid out) — no money figures, unlike the ledger above.
 app.get('/api/referral-history', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
@@ -570,6 +571,83 @@ app.get('/api/referral-history', (req, res) => {
     verified: u.email_verified,
   }));
   res.json({ items });
+});
+
+// Promoter payout details: bank, phone or card, and the day of the month the
+// ruble commission is paid. The day may change once per 90 days (the first
+// pick is free). The account number goes back masked; only the admin bot
+// (/api/bot-admin/payouts) sees it in full, to actually send the money.
+const PAYOUT_BANKS = new Set(['tinkoff', 'sber', 'international', 'mobile']);
+const PAYOUT_DAY_LOCK_MS = 90 * 24 * 60 * 60 * 1000;
+
+function luhnOk(digits) {
+  let sum = 0;
+  for (let i = 0; i < digits.length; i++) {
+    let d = Number(digits[digits.length - 1 - i]);
+    if (i % 2) { d *= 2; if (d > 9) d -= 9; }
+    sum += d;
+  }
+  return sum % 10 === 0;
+}
+// 'card' | 'phone' | null. Cards are 16-19 digits with a valid checksum,
+// phones are 10-15 digits (an optional leading +).
+function payoutAccountKind(raw) {
+  const v = String(raw ?? '').replace(/[\s\-()]/g, '');
+  if (/^\d{16,19}$/.test(v) && luhnOk(v)) return { kind: 'card', value: v };
+  if (/^\+?\d{10,15}$/.test(v)) return { kind: 'phone', value: v };
+  return null;
+}
+function payoutSettingsView(s) {
+  if (!s) return null;
+  return {
+    bank: s.bank,
+    account_masked: '•••• ' + s.account.slice(-4),
+    account_kind: payoutAccountKind(s.account)?.kind ?? null,
+    payout_day: s.payout_day,
+    day_change_available_at: new Date(s.day_changed_at + PAYOUT_DAY_LOCK_MS).toISOString(),
+  };
+}
+
+app.get('/api/payout-settings', (req, res) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  if (!user.is_promoter) return res.status(403).json({ error: 'Not a promoter account' });
+  res.json({ settings: payoutSettingsView(db.getPayoutSettings(user.email)) });
+});
+
+// body: { bank, account?, payout_day }. account may be left out to keep the
+// saved one (the launcher only has it masked).
+app.post('/api/payout-settings', profileLimiter, (req, res) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  if (!user.is_promoter) return res.status(403).json({ error: 'Not a promoter account' });
+  const prev = db.getPayoutSettings(user.email);
+  const bank = String(req.body?.bank ?? '');
+  if (!PAYOUT_BANKS.has(bank)) return res.status(400).json({ error: 'Выбери банк' });
+  const day = Number(req.body?.payout_day);
+  if (!Number.isInteger(day) || day < 1 || day > 28) return res.status(400).json({ error: 'День выплаты: от 1 до 28' });
+
+  let account = prev?.account ?? null;
+  if (req.body?.account != null && String(req.body.account).trim() !== '') {
+    const acc = payoutAccountKind(req.body.account);
+    if (!acc) return res.status(400).json({ error: 'Укажи номер телефона или карты' });
+    account = acc.value;
+  }
+  if (!account) return res.status(400).json({ error: 'Укажи номер телефона или карты' });
+  if (bank === 'mobile' && payoutAccountKind(account)?.kind !== 'phone')
+    return res.status(400).json({ error: 'Для пополнения мобильного нужен номер телефона' });
+
+  const now = Date.now();
+  let dayChangedAt = prev?.day_changed_at ?? now;
+  if (prev && prev.payout_day !== day) {
+    if (now - prev.day_changed_at < PAYOUT_DAY_LOCK_MS) {
+      const until = new Date(prev.day_changed_at + PAYOUT_DAY_LOCK_MS).toLocaleDateString('ru-RU');
+      return res.status(409).json({ error: `День выплаты можно менять раз в 3 месяца — следующий раз с ${until}` });
+    }
+    dayChangedAt = now;
+  }
+  const saved = db.savePayoutSettings(user.email, { bank, account, payout_day: day, day_changed_at: dayChangedAt });
+  res.json({ settings: payoutSettingsView(saved) });
 });
 
 // ── GGsel (seller.ggsel.com, Digiseller-style API) ───────────────────────────
@@ -735,15 +813,16 @@ app.post('/api/activate-key', authLimiter, async (req, res) => {
   // Referral commission: redeeming an actually-paid sapphire promo code (the
   // 100/250/500 packs sold on FunPay — key.source === 'funpay', the default)
   // while `referred_by` is set AND the referrer is a promoter (admin-flagged,
-  // see /api/admin/set-promoter) pays the referrer 25% of the sapphire
-  // amount, in sapphires (1 sapphire = 1 ruble) — paid out manually at
-  // month's end, this just accrues the ledger row. A regular (non-promoter)
-  // referrer earns no commission here — they got their flat 25-sapphire cut
+  // see /api/admin/set-promoter) pays the referrer 55% of the code's price
+  // in RUBLES (a sapphire pack costs 1 ruble per sapphire, so price = amount)
+  // — paid out manually on the promoter's chosen payout day
+  // (/api/payout-settings), this just accrues the ledger row. A regular (non-promoter)
+  // referrer earns no commission here — they got their flat 100-sapphire cut
   // already, on the referral's email verification. A comp/goodwill sapphire
   // key (source: 'admin') never triggers this either way — no real purchase
   // happened, so there's nothing to pay a cut of. Recorded in
   // referral_payouts so it shows up in that promoter's payout ledger.
-  const REFERRAL_COMMISSION_RATE = 0.25;
+  const REFERRAL_COMMISSION_RATE = 0.55;
   let payout = null;
   if (reward === 'sapphires' && (key.source === 'funpay' || key.source === 'ggsel') && user.referred_by) {
     const referrer = db.getUserByReferralCode(user.referred_by);
@@ -1072,8 +1151,8 @@ app.post('/api/admin/revoke-user', adminLimiter, (req, res) => {
   res.json({ success: true });
 });
 
-// Flips an account between a regular referrer (flat 25-sapphire signup
-// bonus, no purchase commission) and a promoter (25% purchase commission,
+// Flips an account between a regular referrer (flat 100-sapphire signup
+// bonus, no purchase commission) and a promoter (55% ruble purchase commission,
 // paid out manually — no auto sapphires). Manual-only by design: promoters
 // are hand-picked affiliates, not something a user opts into themselves.
 // Instant reset of every user's activation quota for the current 3-day
@@ -1407,6 +1486,7 @@ app.get('/api/bot-admin/payouts', (req, res) => {
     email: user.email,
     total: db.getReferralEarnings(user.email),
     payouts: db.getReferralPayouts(user.email, 25),
+    payout_settings: db.getPayoutSettings(user.email), // full account, admin only
   });
 });
 
@@ -1489,6 +1569,11 @@ app.get('/api/games', (_req, res) => {
 // depots/manifests (those stay server-side). Deliberately excludes
 // adultGames: everything else needs no login to browse on the launcher
 // either, adult content does.
+// Launcher "Моды" page: one card per modded game, details under "Подробнее".
+app.get('/api/mods', (_req, res) => {
+  res.json({ mods: mods ?? [] });
+});
+
 app.get('/api/games-showcase', (_req, res) => {
   const games = [...standardGames, ...uniqueGames, ...exclusiveGames]
     .map(g => ({ id: g.id, name: g.name, category: g.category }));
@@ -1865,7 +1950,7 @@ let GAME_NAMES = new Map();
 // once and cached like any other module).
 function reloadGameData() {
   delete require.cache[require.resolve('./games')];
-  ({ standardGames, uniqueGames, adultGames, exclusiveGames } = require('./games'));
+  ({ standardGames, uniqueGames, adultGames, exclusiveGames, mods } = require('./games'));
   UNIQUE_IDS = idsOf(uniqueGames);
   ADULT_IDS = idsOf(adultGames);
   EXCLUSIVE_IDS = idsOf(exclusiveGames);
@@ -2016,6 +2101,11 @@ app.post('/license/validate', authLimiter, (req, res) => {
   if (!tokenStillValid(decoded, user)) return res.status(400).json({ error: 'token revoked' });
   res.json({ tier: mapAccountTierToLicenseTier(refreshUserStatus({ ...user }).tier.toUpperCase()) });
 });
+
+// Friends, presence, SSE events, co-op invites + UDP relay.
+const friends = require('./friends')(app, { db, requireAuth });
+// P2P rooms + WebRTC signaling + TURN credentials (rides friends' SSE stream).
+require('./rooms')(app, { requireAuth, isDiscordBot, db, friends, gameName: (id) => GAME_NAMES.get(String(id)) });
 
 // Catch-all: any route that throws/rejects without handling it itself lands
 // here instead of Express's default handler, which leaks a stack trace +

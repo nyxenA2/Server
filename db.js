@@ -93,7 +93,7 @@ db.exec(`
     expires_at INTEGER NOT NULL
   );
   -- One row per sapphire promo code (100/250/500, sold on FunPay) redeemed by
-  -- an account that has referred_by set — the referrer's 40% cut ledger.
+  -- an account that has referred_by set — the promoter's 55% ruble cut ledger.
   -- Written atomically with the redemption itself (see activateKeyTx) so a
   -- crash mid-write can never credit the commission without recording it,
   -- or vice versa.
@@ -135,8 +135,8 @@ try { db.exec(`ALTER TABLE users ADD COLUMN sapphires INTEGER NOT NULL DEFAULT 0
 try { db.exec(`ALTER TABLE users ADD COLUMN login_streak INTEGER NOT NULL DEFAULT 0`); } catch {}
 try { db.exec(`ALTER TABLE users ADD COLUMN last_login_ymd TEXT`); } catch {}
 // Promoter: admin-flagged affiliate account (set via /api/admin/set-promoter).
-// Earns the 25% purchase commission (referral_payouts) instead of the flat
-// 25-sapphire signup bonus a regular referrer gets — see server.js's
+// Earns the 55% ruble purchase commission (referral_payouts) instead of the flat
+// 100-sapphire signup bonus a regular referrer gets — see server.js's
 // /api/verify-email and /api/activate-key referral logic.
 try { db.exec(`ALTER TABLE users ADD COLUMN is_promoter INTEGER NOT NULL DEFAULT 0`); } catch {}
 // Existing rows default to 'funpay' (same as the column default) — every key
@@ -312,7 +312,7 @@ function rebindHwid(email, hwid) {
 function createUser(data) {
   if (userCache.has(data.email)) throw new Error('EMAIL_EXISTS');
   if (hwidIndex.has(data.hwid))  throw new Error('HWID_EXISTS');
-  return saveUser({
+  saveUser({
     email:                  data.email,
     password:               data.password,
     hwid:                   data.hwid,
@@ -333,6 +333,8 @@ function createUser(data) {
     login_streak:           0,
     last_login_ymd:         null,
   });
+  stampNewUser(data.email);
+  return getUserByEmail(data.email);
 }
 
 function addSapphires(email, amount) {
@@ -397,6 +399,7 @@ const deleteUserTx = db.transaction((email) => {
 function deleteUser(email) {
   const backup = deleteUserTx(email);
   if (!backup) return null;
+  deleteFriendDataTx(email);
   userCache.delete(email);
   hwidIndex.delete(backup.user.hwid);
   return backup;
@@ -414,7 +417,7 @@ function resetAllActivationCycles() {
 
 // "История приглашений" for a regular (non-promoter) referrer — who they
 // referred and whether that account has verified (the point where the
-// referrer's flat 25-sapphire bonus fired). No money figures in here, unlike
+// referrer's flat 100-sapphire bonus fired). No money figures in here, unlike
 // referral_payouts — regular referrers don't earn a purchase commission.
 function getReferredUsers(referralCode) {
   if (!referralCode) return [];
@@ -601,14 +604,14 @@ function getReferralEarnings(referrerEmail) {
   return stmtSumReferralCommission.get(referrerEmail).total;
 }
 
-// `payout`, when present, credits the referrer's 40% cut and logs it in the
-// same transaction as the redemption — see the referral_payouts comment above.
+// `payout`, when present, logs the referrer's ruble cut in the same
+// transaction as the redemption — see the referral_payouts comment above.
+// Rubles are paid out by hand on the promoter's payout day, so nothing is
+// credited to the sapphire balance here.
 const activateKeyTx = db.transaction((userObj, keyObj, payout) => {
   const savedUser = saveUser(userObj);
   saveKey(keyObj);
   if (payout) {
-    const referrer = getUserByEmail(payout.referrer_email);
-    if (referrer) saveUser({ ...referrer, sapphires: (referrer.sapphires || 0) + payout.commission });
     stmtInsertReferralPayout.run({
       referrer_email: payout.referrer_email,
       referred_email: payout.referred_email,
@@ -782,6 +785,135 @@ function addNotification(kind, title, body) {
 }
 function listNotifications(limit = 50) { return stmtListNotifications.all(limit); }
 
+// Friends + co-op invites (friends.js). One friendships row per pair with
+// a < b, so "are A and B friends" is a single primary-key lookup either way.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS friendships (
+    a            TEXT NOT NULL,
+    b            TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (a, b)
+  );
+  CREATE INDEX IF NOT EXISTS friendships_b ON friendships (b);
+  CREATE TABLE IF NOT EXISTS friend_blocks (
+    blocker    TEXT NOT NULL,
+    blocked    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (blocker, blocked)
+  );
+  CREATE TABLE IF NOT EXISTS coop_sessions (
+    id         TEXT PRIMARY KEY,
+    token      INTEGER NOT NULL,
+    game       TEXT NOT NULL,
+    host       TEXT NOT NULL,
+    guest      TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    video_mode TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+`);
+const pair = (x, y) => (x < y ? [x, y] : [y, x]);
+const stmtGetFriendship = db.prepare('SELECT * FROM friendships WHERE a = ? AND b = ?');
+const stmtListFriendships = db.prepare('SELECT * FROM friendships WHERE a = ? OR b = ?');
+const stmtInsertFriendship = db.prepare(
+  "INSERT INTO friendships (a, b, status, requested_by, created_at) VALUES (?, ?, 'pending', ?, ?)"
+);
+const stmtAcceptFriendship = db.prepare("UPDATE friendships SET status = 'accepted' WHERE a = ? AND b = ?");
+const stmtDeleteFriendship = db.prepare('DELETE FROM friendships WHERE a = ? AND b = ?');
+const stmtIsBlocked = db.prepare('SELECT 1 FROM friend_blocks WHERE blocker = ? AND blocked = ?');
+const stmtInsertBlock = db.prepare('INSERT OR IGNORE INTO friend_blocks (blocker, blocked, created_at) VALUES (?, ?, ?)');
+const stmtDeleteBlock = db.prepare('DELETE FROM friend_blocks WHERE blocker = ? AND blocked = ?');
+const stmtListBlocks = db.prepare('SELECT blocked FROM friend_blocks WHERE blocker = ?');
+const stmtEmailByNick = db.prepare('SELECT email, nickname FROM profiles WHERE nickname_lc = ?');
+
+function getFriendship(x, y) { return stmtGetFriendship.get(...pair(x, y)) ?? null; }
+function listFriendships(email) { return stmtListFriendships.all(email, email); }
+function addFriendRequest(from, to) { stmtInsertFriendship.run(...pair(from, to), from, Date.now()); }
+function acceptFriendship(x, y) { stmtAcceptFriendship.run(...pair(x, y)); }
+function deleteFriendship(x, y) { stmtDeleteFriendship.run(...pair(x, y)); }
+function isBlocked(blocker, blocked) { return !!stmtIsBlocked.get(blocker, blocked); }
+const blockUserTx = db.transaction((blocker, blocked) => {
+  stmtInsertBlock.run(blocker, blocked, Date.now());
+  stmtDeleteFriendship.run(...pair(blocker, blocked));
+});
+function blockUser(blocker, blocked) { blockUserTx(blocker, blocked); }
+function unblockUser(blocker, blocked) { stmtDeleteBlock.run(blocker, blocked); }
+function listBlocked(email) { return stmtListBlocks.all(email).map((r) => r.blocked); }
+function getEmailByNickname(nickname) { return stmtEmailByNick.get(String(nickname).trim().toLowerCase()) ?? null; }
+
+const stmtInsertCoop = db.prepare(`
+  INSERT INTO coop_sessions (id, token, game, host, guest, state, video_mode, created_at, expires_at)
+  VALUES (@id, @token, @game, @host, @guest, @state, @video_mode, @created_at, @expires_at)
+`);
+const stmtGetCoop = db.prepare('SELECT * FROM coop_sessions WHERE id = ?');
+const stmtSetCoopState = db.prepare('UPDATE coop_sessions SET state = ?, expires_at = ? WHERE id = ?');
+const stmtOpenCoopFor = db.prepare(
+  "SELECT * FROM coop_sessions WHERE state != 'closed' AND expires_at > ? AND (host = ? OR guest = ?) ORDER BY created_at DESC"
+);
+const stmtActiveCoops = db.prepare("SELECT * FROM coop_sessions WHERE state = 'active' AND expires_at > ?");
+const stmtExpiredCoops = db.prepare("SELECT * FROM coop_sessions WHERE state != 'closed' AND expires_at <= ?");
+const stmtPruneCoops = db.prepare("DELETE FROM coop_sessions WHERE state = 'closed' OR expires_at < ?");
+
+function createCoopSession(s) { stmtInsertCoop.run(s); return s; }
+function getCoopSession(id) { return stmtGetCoop.get(String(id)) ?? null; }
+function setCoopState(id, state, expiresAt) { stmtSetCoopState.run(state, expiresAt, id); }
+function openCoopSessionsFor(email) { return stmtOpenCoopFor.all(Date.now(), email, email); }
+function activeCoopSessions() { return stmtActiveCoops.all(Date.now()); }
+function expiredOpenCoopSessions() { return stmtExpiredCoops.all(Date.now()); }
+function pruneCoopSessions() { stmtPruneCoops.run(Date.now()); }
+
+const deleteFriendDataTx = db.transaction((email) => {
+  db.prepare('DELETE FROM friendships WHERE a = ? OR b = ?').run(email, email);
+  db.prepare('DELETE FROM friend_blocks WHERE blocker = ? OR blocked = ?').run(email, email);
+  db.prepare('DELETE FROM coop_sessions WHERE host = ? OR guest = ?').run(email, email);
+  db.prepare('DELETE FROM payout_settings WHERE email = ?').run(email);
+});
+
+// Public profile id (shown as #123, lets friends add someone without a
+// nickname) and sign-up time. Kept out of userCache/saveUser on purpose:
+// both are written once and never by the upsert. Old accounts get their
+// rowid as id; their created_at stays NULL (never recorded before).
+try { db.exec('ALTER TABLE users ADD COLUMN public_id INTEGER'); } catch {}
+try { db.exec('ALTER TABLE users ADD COLUMN created_at INTEGER'); } catch {}
+db.exec(`
+  UPDATE users SET public_id = rowid WHERE public_id IS NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS users_public_id ON users (public_id);
+`);
+const stmtStampNewUser = db.prepare(`
+  UPDATE users SET created_at = ?, public_id = (SELECT COALESCE(MAX(public_id), 0) + 1 FROM users)
+  WHERE email = ? AND public_id IS NULL
+`);
+const stmtUserMeta = db.prepare('SELECT public_id, created_at FROM users WHERE email = ?');
+const stmtEmailByPublicId = db.prepare('SELECT email FROM users WHERE public_id = ?');
+function stampNewUser(email) { stmtStampNewUser.run(Date.now(), email); }
+function getUserMeta(email) { return stmtUserMeta.get(email) ?? { public_id: null, created_at: null }; }
+function getEmailByPublicId(id) { return stmtEmailByPublicId.get(Number(id))?.email ?? null; }
+
+// Promoter payout details: where the monthly ruble payout goes and on which
+// day of the month. payout_day may change once per 90 days (day_changed_at).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS payout_settings (
+    email          TEXT PRIMARY KEY,
+    bank           TEXT NOT NULL,
+    account        TEXT NOT NULL,
+    payout_day     INTEGER NOT NULL,
+    day_changed_at INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+  );
+`);
+const stmtGetPayoutSettings = db.prepare('SELECT bank, account, payout_day, day_changed_at FROM payout_settings WHERE email = ?');
+const stmtUpsertPayoutSettings = db.prepare(`
+  INSERT INTO payout_settings (email, bank, account, payout_day, day_changed_at, updated_at)
+  VALUES (@email, @bank, @account, @payout_day, @day_changed_at, @updated_at)
+  ON CONFLICT(email) DO UPDATE SET bank = excluded.bank, account = excluded.account,
+    payout_day = excluded.payout_day, day_changed_at = excluded.day_changed_at, updated_at = excluded.updated_at
+`);
+function getPayoutSettings(email) { return stmtGetPayoutSettings.get(email) ?? null; }
+function savePayoutSettings(email, s) { stmtUpsertPayoutSettings.run({ email, ...s, updated_at: Date.now() }); return getPayoutSettings(email); }
+
 module.exports = {
   init,
   addNotification, listNotifications,
@@ -798,4 +930,9 @@ module.exports = {
   getRental, getActiveRentals, rentGameTx,
   upsertLinkCode, getLinkCode, deleteLinkCode,
   upsertDiscordLink, getEmailByDiscordId, getDiscordLinkByEmail, deleteDiscordLink,
+  getFriendship, listFriendships, addFriendRequest, acceptFriendship, deleteFriendship,
+  isBlocked, blockUser, unblockUser, listBlocked, getEmailByNickname,
+  stampNewUser, getUserMeta, getEmailByPublicId,
+  getPayoutSettings, savePayoutSettings,
+  createCoopSession, getCoopSession, setCoopState, openCoopSessionsFor, activeCoopSessions, expiredOpenCoopSessions, pruneCoopSessions,
 };
