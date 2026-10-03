@@ -266,10 +266,23 @@ function getUserByAnyEmail(email) {
   return null;
 }
 
+// Fields the launcher shows in its account chip; a change pushes a `status`
+// hint over the user's SSE stream (see setOnStatusChange) instead of the
+// launcher polling /api/user-status.
+const STATUS_FIELDS = ['tier', 'exp_date', 'sapphires', 'activations_this_cycle', 'extra_activations', 'last_cycle_start', 'email_verified', 'is_promoter', 'referral_code'];
+let onStatusChange = null;
+function setOnStatusChange(fn) { onStatusChange = fn; }
+
 function saveUser(userObj) {
   const existing = userCache.get(userObj.email) ?? {};
   const merged   = { ...existing, ...userObj };
+  // Read routes (/api/user-status, the gated catalog lists) save after
+  // refreshUserStatus on every call — skip the write when nothing changed.
+  if (userCache.has(merged.email) && Object.keys(merged).every((k) => merged[k] === existing[k])) return existing;
   userCache.set(merged.email, merged);
+  if (onStatusChange && STATUS_FIELDS.some((k) => merged[k] !== existing[k])) {
+    try { onStatusChange(merged.email); } catch {}
+  }
   hwidIndex.set(merged.hwid, merged.email);
   stmtUpsertUser.run({
     email:                  merged.email,
@@ -728,13 +741,27 @@ function getEmailByDiscordId(discordId) { return stmtGetDiscordLink.get(discordI
 function getDiscordLinkByEmail(email) { return stmtGetDiscordLinkByEmail.get(email) ?? null; }
 function deleteDiscordLink(discordId) { stmtDeleteDiscordLink.run(discordId); }
 
+// avatar_hash: content address for GET /api/avatar/:hash, so friend lists
+// carry a short cacheable URL instead of the whole data URL (up to 200 KB)
+// on every refresh. Backfilled once for profiles saved before the column.
+try { db.exec('ALTER TABLE profiles ADD COLUMN avatar_hash TEXT'); } catch {}
+db.exec('CREATE INDEX IF NOT EXISTS profiles_avatar_hash ON profiles (avatar_hash)');
+const avatarHash = (a) => (a ? crypto.createHash('sha256').update(a).digest('hex').slice(0, 32) : null);
+{
+  const set = db.prepare('UPDATE profiles SET avatar_hash = ? WHERE email = ?');
+  for (const r of db.prepare('SELECT email, avatar FROM profiles WHERE avatar IS NOT NULL AND avatar_hash IS NULL').all()) set.run(avatarHash(r.avatar), r.email);
+}
+const stmtAvatarByHash = db.prepare('SELECT avatar FROM profiles WHERE avatar_hash = ? LIMIT 1');
+const stmtAvatarHash = db.prepare('SELECT avatar_hash FROM profiles WHERE email = ?');
+function getAvatarByHash(hash) { return stmtAvatarByHash.get(String(hash))?.avatar ?? null; }
+function getAvatarHash(email) { return stmtAvatarHash.get(email)?.avatar_hash ?? null; }
 const stmtGetProfile = db.prepare('SELECT nickname, avatar, banner, accent FROM profiles WHERE email = ?');
 const stmtGetProfileByNick = db.prepare('SELECT email FROM profiles WHERE nickname_lc = ?');
 const stmtUpsertProfile = db.prepare(`
-  INSERT INTO profiles (email, nickname, nickname_lc, avatar, banner, accent, updated_at)
-  VALUES (@email, @nickname, @nickname_lc, @avatar, @banner, @accent, @updated_at)
+  INSERT INTO profiles (email, nickname, nickname_lc, avatar, avatar_hash, banner, accent, updated_at)
+  VALUES (@email, @nickname, @nickname_lc, @avatar, @avatar_hash, @banner, @accent, @updated_at)
   ON CONFLICT(email) DO UPDATE SET nickname = excluded.nickname, nickname_lc = excluded.nickname_lc,
-    avatar = excluded.avatar, banner = excluded.banner, accent = excluded.accent, updated_at = excluded.updated_at
+    avatar = excluded.avatar, avatar_hash = excluded.avatar_hash, banner = excluded.banner, accent = excluded.accent, updated_at = excluded.updated_at
 `);
 
 const EMPTY_PROFILE = { nickname: null, avatar: null, banner: null, accent: null };
@@ -749,6 +776,7 @@ function saveProfile(email, p) {
     nickname: p.nickname,
     nickname_lc: p.nickname ? p.nickname.toLowerCase() : null,
     avatar: p.avatar,
+    avatar_hash: avatarHash(p.avatar),
     banner: p.banner,
     accent: p.accent,
     updated_at: Date.now(),
@@ -918,7 +946,7 @@ module.exports = {
   init,
   addNotification, listNotifications,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, rebindHwid, getUserByReferralCode, isReferralCodeTaken,
-  saveUser, createUser, deleteUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
+  saveUser, setOnStatusChange, createUser, deleteUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
   getKey, saveKey, getAllKeys, activateKeyTx,
   getReferralPayouts, getReferralEarnings,
   recordGameActivation, recordUserActivation, getUserActivations, syncUserLibrary, getTopGames,
@@ -926,7 +954,7 @@ module.exports = {
   noteCodeFail, clearCodeFail,
   isDownloadTokenUsed, markDownloadTokenUsed, pruneExpiredDownloadTokens,
   getAllSteamDescs, saveSteamDesc,
-  getProfile, saveProfile, isNicknameTaken,
+  getProfile, saveProfile, isNicknameTaken, getAvatarByHash, getAvatarHash,
   getRental, getActiveRentals, rentGameTx,
   upsertLinkCode, getLinkCode, deleteLinkCode,
   upsertDiscordLink, getEmailByDiscordId, getDiscordLinkByEmail, deleteDiscordLink,

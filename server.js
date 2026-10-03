@@ -156,6 +156,9 @@ app.use((err, req, res, next) => {
   next(err);
 });
 app.use(express.json({ limit: '1mb' }));
+// Express 5 leaves req.body undefined when no parser ran (no JSON body);
+// the handlers destructure it, so keep Express 4's empty-object default.
+app.use((req, _res, next) => { req.body ??= {}; next(); });
 
 const globalLimiter = rateLimit({ windowMs: 15*60*1000, max: 1000, message: { error: 'Too many requests' } });
 const authLimiter   = rateLimit({ windowMs: 10*60*1000, max: 20,   message: { error: 'Too many login attempts' } });
@@ -183,7 +186,12 @@ function minRankForApp(appId) {
   return TIER_RANK.FREE;
 }
 function userCanDownloadApp(user, appId) {
-  const tier = String(user.tier).toUpperCase();
+  // Depot manifests map to a Set of owning games (shared depots): allowed if
+  // any owner is. String(Set) used to read as an unknown FREE app.
+  if (appId instanceof Set) return [...appId].some((id) => userCanDownloadApp(user, id));
+  // Effective tier: an expired plan counts as FREE even before something
+  // calls refreshUserStatus and saves the downgrade.
+  const tier = String(refreshUserStatus({ ...user }).tier).toUpperCase();
 
   if (tier === 'STAFF') return !EXCLUSIVE_IDS.has(String(appId));
   const userRank = TIER_RANK[tier] ?? 0;
@@ -445,7 +453,9 @@ app.post('/api/reset-password', codeLimiter, async (req, res) => {
   // the copy captured ~100ms ago would silently roll back anything that
   // changed meanwhile (a sapphire purchase, a tier activation).
   const fresh = db.getUserByEmail(user.email) ?? user;
-  db.saveUser({ ...fresh, password: hashed, reset_code: null, reset_code_exp: null });
+  // token_version + 1 revokes every token issued before the reset (launcher
+  // and web) — the point of resetting a password on a compromised account.
+  db.saveUser({ ...fresh, password: hashed, reset_code: null, reset_code_exp: null, token_version: (fresh.token_version ?? 0) + 1 });
   res.json({ success: true });
 });
 
@@ -782,7 +792,9 @@ app.post('/api/activate-key', authLimiter, async (req, res) => {
   const isValid = key.type === 'multi_use' ? !alreadyUsedByMe : !key.used;
   if (!isValid) return res.status(400).json({ error: 'Key is expired or already used by you' });
   const reward = key.type === 'multi_use' ? key.reward_type : key.type;
-  user = { ...user };
+  // Re-read: the GGsel lookup above can take seconds, and saving the copy
+  // captured before it would roll back anything that changed meanwhile.
+  user = { ...(db.getUserByEmail(user.email) ?? user) };
   if (reward === 'plus_one') {
     user.extra_activations = (user.extra_activations || 0) + 1;
   } else if (reward === 'tier_upgrade') {
@@ -986,6 +998,16 @@ app.get('/api/profile', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   res.json(db.getProfile(user.email));
+});
+
+// Avatar bytes by content hash (friend lists link here). The 128-bit hash
+// is only handed out to friends; the bytes never change for a given hash.
+app.get('/api/avatar/:hash', (req, res) => {
+  if (!/^[0-9a-f]{32}$/.test(req.params.hash)) return res.status(404).end();
+  const m = db.getAvatarByHash(req.params.hash)?.match(/^data:(image\/(?:png|jpeg|webp));base64,(.+)$/);
+  if (!m) return res.status(404).end();
+  res.set({ 'Content-Type': m[1], 'Cache-Control': 'public, max-age=31536000, immutable', 'Cross-Origin-Resource-Policy': 'cross-origin' });
+  res.send(Buffer.from(m[2], 'base64'));
 });
 
 // Cosmetic only (nickname/avatar/banner/accent), so the website may edit it
@@ -1832,9 +1854,22 @@ function fileGate(req, res, next) {
   return next();
 }
 
-app.use('/storage',  fileGate, express.static(storagePath, staticOptions));
-app.use('/files',    fileGate, express.static(storagePath, staticOptions));
-app.use('/download', fileGate, express.static(storagePath, staticOptions));
+// Once fileGate authorized the request, nginx streams the file: X-Accel-Redirect
+// to an internal location aliased to STORAGE_DIR (sendfile, Range, no Node
+// in the data path). STORAGE_ACCEL_PREFIX names that location, e.g.
+// /_nova_storage/; unset (local dev, no nginx) falls back to express.static.
+const STORAGE_ACCEL_PREFIX = process.env.STORAGE_ACCEL_PREFIX || '';
+const storageStatic = express.static(storagePath, staticOptions);
+function serveStorage(req, res, next) {
+  if (!STORAGE_ACCEL_PREFIX) return storageStatic(req, res, next);
+  // req.path is still percent-encoded and fileGate already rejected '..';
+  // rewriteOnlineUrlForExclusive may have changed req.url, which req.path follows.
+  res.set('X-Accel-Redirect', STORAGE_ACCEL_PREFIX.replace(/\/$/, '') + req.path);
+  res.end();
+}
+app.use('/storage',  fileGate, serveStorage);
+app.use('/files',    fileGate, serveStorage);
+app.use('/download', fileGate, serveStorage);
 
 app.get('/api/latest-version', (_req, res) => {
   const manifestPath = path.join(__dirname, 'update-manifest.json');
@@ -2104,6 +2139,8 @@ app.post('/license/validate', authLimiter, (req, res) => {
 
 // Friends, presence, SSE events, co-op invites + UDP relay.
 const friends = require('./friends')(app, { db, requireAuth });
+// Plan/sapphire/quota changes reach the launcher's account chip as a push.
+db.setOnStatusChange((email) => friends.send(email, { type: 'status' }));
 // P2P rooms + WebRTC signaling + TURN credentials (rides friends' SSE stream).
 require('./rooms')(app, { requireAuth, isDiscordBot, db, friends, gameName: (id) => GAME_NAMES.get(String(id)) });
 

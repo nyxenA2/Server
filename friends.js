@@ -22,6 +22,7 @@ const VIDEO_MODES        = new Set(['remoteplay']); // 'stream' needs P2P (conce
 const RELAY_PORT         = Number(process.env.RELAY_PORT ?? 27961);
 const RELAY_BIND         = process.env.RELAY_BIND || '0.0.0.0';
 const RELAY_PUBLIC_HOST  = process.env.RELAY_PUBLIC_HOST || 'api.grimunlocked.cc';
+const PUBLIC_API         = process.env.PUBLIC_API_BASE || 'https://api.grimunlocked.cc';
 const RELAY_MAGIC        = 0x4e565231; // 'NVR1'
 const RELAY_HEADER       = 21;         // magic(4) + session id(16) + role(1)
 const RELAY_MAX_PKT      = 256;
@@ -89,9 +90,12 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   });
 
   // ── friends ────────────────────────────────────────────────────────────────
+  // Avatar as a content-addressed URL (GET /api/avatar/:hash, cached forever
+  // by the client) — the list is re-read on every friend's status change.
+  const avatarUrl = (email) => { const h = db.getAvatarHash(email); return h ? `${PUBLIC_API}/api/avatar/${h}` : null; };
   function card(email, withStatus) {
     const p = db.getProfile(email);
-    const base = { id: idOf(email), nickname: p.nickname, avatar: p.avatar };
+    const base = { id: idOf(email), nickname: p.nickname, avatar: avatarUrl(email) };
     return withStatus ? { ...base, status: statusOf(email), game: gameOf(email) } : base;
   }
 
@@ -224,7 +228,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     res.json({
       id: meta.public_id,
       nickname: p.nickname,
-      avatar: p.avatar,
+      avatar: avatarUrl(o),
       banner: p.banner,
       accent: p.accent,
       tier: tierActive ? u.tier : 'FREE',
