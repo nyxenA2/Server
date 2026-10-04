@@ -1,14 +1,14 @@
 // Re-runs the auto-category rules (lib/gameZip.mjs classifyGame) over every
-// game already in games.js. LOCAL only — deploying stays a separate step.
+// game already in the catalog. LOCAL only — deploying stays a separate step.
 //
 //   node scripts/reclassify-games.mjs          dry run: prints moves, writes reclassify-plan.json
-//   node scripts/reclassify-games.mjs --apply  rewrites games.js from reclassify-plan.json
+//   node scripts/reclassify-games.mjs --apply  moves the games in the local catalog per reclassify-plan.json
 //
 // Games Steam can't classify (category null) keep their current section.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fetchSteamInfo, loadGamesData, CATEGORY_ARRAY, GAMES_PATH } from './lib/gameZip.mjs';
+import { fetchSteamInfo, loadGamesData, editGameEntry, CATEGORY_ARRAY } from './lib/gameZip.mjs';
 
 const PLAN_PATH = join(import.meta.dirname, 'reclassify-plan.json');
 // Steam appdetails allows ~200 requests / 5 min per IP.
@@ -38,19 +38,14 @@ async function dryRun() {
 
 function apply() {
   const plan = new Map(JSON.parse(readFileSync(PLAN_PATH, 'utf8')).map((p) => [p.id, p.to]));
-  const buckets = Object.fromEntries(Object.keys(CATEGORY_ARRAY).map((c) => [c, []]));
+  let moved = 0;
   for (const g of allGames(loadGamesData())) {
     const category = plan.get(g.id) ?? g.category;
-    buckets[category].push({ ...g, category });
+    if (category === g.category) continue;
+    editGameEntry(g.id, (e) => ({ ...e, category }));
+    moved++;
   }
-  const sections = Object.entries(CATEGORY_ARRAY).map(
-    ([cat, arr]) => `const ${arr} = [\n${buckets[cat].map((g) => '  ' + JSON.stringify(g)).join(',\n')}\n];`
-  );
-  writeFileSync(
-    GAMES_PATH,
-    `'use strict';\n\n${sections.join('\n\n')}\n\nmodule.exports = { ${Object.values(CATEGORY_ARRAY).join(', ')} };\n`
-  );
-  console.log('games.js rewritten:', Object.fromEntries(Object.entries(buckets).map(([c, b]) => [c, b.length])));
+  console.log(`catalog updated: ${moved} game(s) moved`, Object.fromEntries(Object.entries(loadGamesData()).map(([c, b]) => [c, b.length])));
 }
 
 if (process.argv.includes('--apply')) apply();

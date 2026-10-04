@@ -57,4 +57,44 @@ runMigrations(newer, list);
 console.warn = warn;
 assert.match(warned, /newer than this code/); assert.equal(version(newer), 9);
 
+
+// ── game catalog (lib/gamesStore.js) ─────────────────────────────────────────
+const store = require('../lib/gamesStore.js');
+const cat = new Database(':memory:');
+cat.pragma('foreign_keys = ON');
+applySchema(cat);
+const entries = () => store.listAll(cat);
+const g = (id, category, depots) => ({ id, name: `Game ${id}`, category, online: false, ...(depots && { depots }) });
+store.replaceAll(cat, []);
+store.insert(cat, g('1', 'standard', [{ id: '11', manifest: '111' }, { id: '12', manifest: '222' }]));
+store.insert(cat, g('2', 'unique'));
+store.insert(cat, g('3', 'standard'));
+assert.deepEqual(entries().map((e) => e.id), ['1', '2', '3'], 'insertion order is catalog order');
+assert.deepEqual(entries()[0].depots, [{ id: '11', manifest: '111' }, { id: '12', manifest: '222' }], 'depots keep order');
+assert.equal('depots' in entries()[1], false, 'a game without depots has no depots key');
+assert.throws(() => store.insert(cat, g('1', 'adult')), /UNIQUE|constraint/, 'duplicate appid');
+assert.throws(() => store.insert(cat, { ...g('4', 'standard'), extra: 1 }), /unknown game field/);
+assert.throws(() => store.insert(cat, g('x', 'standard')), /bad game id/);
+assert.throws(() => store.insert(cat, g('5', 'nope')), /unknown category/);
+assert.throws(() => store.insert(cat, g('6', 'standard', [{ id: '1', manifest: 'zz' }])), /bad depot/);
+assert.equal(entries().length, 3, 'a rejected insert changes nothing');
+
+const old = store.edit(cat, '1', (e) => ({ ...e, online: true }));
+assert.equal(old.online, false);
+assert.deepEqual(entries().map((e) => e.id), ['1', '2', '3'], 'same category keeps the position');
+assert.equal(entries()[0].online, true);
+assert.equal(entries()[0].depots.length, 2, 'depots survive an edit');
+store.edit(cat, '1', (e) => ({ ...e, category: 'adult' }));
+assert.deepEqual(entries().map((e) => e.id), ['2', '3', '1'], 'another category moves the game last');
+assert.throws(() => store.edit(cat, '3', (e) => ({ ...e, name: '' })), /name is required/);
+assert.equal(store.getOne(cat, '3').name, 'Game 3', 'a failed edit rolls back (the game is not lost)');
+store.edit(cat, '2', () => null);
+assert.deepEqual(entries().map((e) => e.id), ['3', '1']);
+assert.equal(cat.prepare('SELECT COUNT(*) AS n FROM game_depots WHERE game_id = ?').get('2').n, 0);
+assert.throws(() => store.edit(cat, '99', (e) => e), /not in the catalog/);
+assert.deepEqual(Object.keys(store.byCategory(entries())), ['standardGames', 'uniqueGames', 'adultGames', 'exclusiveGames']);
+const snap = store.snapshotText(entries());
+assert.deepEqual(JSON.parse(snap).games, entries());
+assert.equal(snap.split('\n').length, entries().length + 3, 'one game per line');
+
 console.log('schema selftest: OK');

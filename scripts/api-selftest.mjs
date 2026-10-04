@@ -16,7 +16,8 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const SERVER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const { exclusiveGames } = createRequire(import.meta.url)('../games.js');
+// The test server's empty database imports the same catalog (see migrations.js).
+const exclusiveGames = createRequire(import.meta.url)('../lib/gamesStore.js').readLegacy(SERVER_DIR).filter((g) => g.category === 'exclusive');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-api-selftest-'));
 const STORAGE = path.join(tmp, 'storage');
 const PORT = 3993, B = `http://127.0.0.1:${PORT}`;

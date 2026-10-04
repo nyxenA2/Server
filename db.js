@@ -730,8 +730,11 @@ const stmtUpsertPayoutSettings = db.prepare(`
 function getPayoutSettings(email) { return stmtGetPayoutSettings.get(email) ?? null; }
 function savePayoutSettings(email, s) { stmtUpsertPayoutSettings.run({ email, ...s, updated_at: Date.now() }); return getPayoutSettings(email); }
 
+// The game catalog (tables games + game_depots), every game in catalog order.
+const getGameCatalog = () => require('./lib/gamesStore').listAll(db);
+
 module.exports = {
-  init,
+  init, getGameCatalog,
   addNotification, listNotifications, setOnNotification,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, rebindHwid, getUserByReferralCode, isReferralCodeTaken,
   saveUser, setOnStatusChange, createUser, deleteUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,

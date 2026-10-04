@@ -99,7 +99,7 @@ router.post('/api/admin/reload-games', adminLimiter, (req, res) => {
   try {
     res.json({ success: true, counts: reloadGamesNow() });
   } catch (e) {
-    res.status(500).json({ error: `Failed to reload games.js: ${e.message}` });
+    res.status(500).json({ error: `Failed to reload the catalog: ${e.message}` });
   }
 });
 

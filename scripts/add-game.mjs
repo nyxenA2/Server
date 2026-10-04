@@ -66,7 +66,7 @@ async function main() {
     }
 
     const { dupeGame, collisions } = checkConflicts(appId, depots, loadGamesData());
-    if (dupeGame) fail(`appid ${appId} is already in games.js as "${dupeGame.name}" (category: ${dupeGame.category})`);
+    if (dupeGame) fail(`appid ${appId} is already in the catalog as "${dupeGame.name}" (category: ${dupeGame.category})`);
     for (const c of collisions) {
       const msg = `depot ${c.depotId} is already used by "${c.ownerName}" (${c.ownerCategory})`;
       if (!force) fail(`${msg}. Pass --force to add anyway.`);
@@ -78,9 +78,9 @@ async function main() {
     insertGameEntry(category, entry);
     stageFiles(extractDir, luaFile, manifestFiles);
 
-    console.log(`\n[add-game] Added to games.js (${CATEGORY_ARRAY[category]}): ${JSON.stringify(entry)}`);
+    console.log(`\n[add-game] Added to the local catalog (${category}): ${JSON.stringify(entry)}`);
     console.log(`[add-game] Staged locally: storage/lua/${luaFile}, storage/manifests/${manifestFiles.join(', ')}`);
-    console.log(`[add-game] Not deployed yet — scp the staged files + games.js to the VPS, then POST /api/admin/reload-games.`);
+    console.log(`[add-game] Not deployed yet — use Game Adder's deploy (or scp the staged files, then "node scripts/catalog-cli.mjs add" on the VPS and POST /api/admin/reload-games).`);
   } finally {
     cleanupExtractDir(extractDir);
   }

@@ -1,15 +1,16 @@
 // Shared by scripts/add-game.mjs (CLI, one game at a time) and
 // scripts/game-adder (the desktop batch tool) — parsing/validating a bot
-// zip and writing it into games.js is identical either way, only how many
+// zip and writing it into the catalog database is identical either way, only how many
 // times it's called and where the input comes from differs.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, copyFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const store = require('../../lib/gamesStore.js');
 
 export const CATEGORY_ARRAY = {
   standard: 'standardGames',
@@ -18,7 +19,7 @@ export const CATEGORY_ARRAY = {
   exclusive: 'exclusiveGames',
 };
 
-export const GAMES_PATH = join(import.meta.dirname, '..', '..', 'games.js');
+const SERVER_DIR = join(import.meta.dirname, '..', '..');
 export const STORAGE_LUA_DIR = join(import.meta.dirname, '..', '..', 'storage', 'lua');
 export const STORAGE_MANIFEST_DIR = join(import.meta.dirname, '..', '..', 'storage', 'manifests');
 // Capitalization matches the real VPS layout (server.js's fileGate/
@@ -154,12 +155,41 @@ export async function fetchSteamInfo(appId) {
   return { name: data?.name ?? null, ...classifyGame(data, protection) };
 }
 
-/// Fresh read of games.js every time — a batch run adding several games in
-/// one sitting needs each check to see the ones added earlier in the same
-/// batch, not a stale snapshot from process start.
+// The catalog lives in the server's SQLite file (tables games + game_depots,
+// lib/gamesStore.js). On the VPS that is the live database (WAL, so the server
+// keeps running while a script writes); on a dev machine it is the local one,
+// which the first call fills from games.js / catalog.snapshot.json.
+let catalogDb;
+function db() {
+  if (catalogDb) return catalogDb;
+  const Database = require('better-sqlite3');
+  catalogDb = new Database(process.env.GRIM_DB_PATH || join(SERVER_DIR, 'grim.db'));
+  catalogDb.pragma('journal_mode = WAL');
+  catalogDb.pragma('busy_timeout = 5000');
+  catalogDb.pragma('foreign_keys = ON');
+  store.createTables(catalogDb);
+  if (!catalogDb.prepare('SELECT 1 FROM games LIMIT 1').get()) {
+    const legacy = store.readLegacy(SERVER_DIR);
+    if (legacy) store.replaceAll(catalogDb, legacy);
+  }
+  return catalogDb;
+}
+
+/// { standardGames, uniqueGames, adultGames, exclusiveGames } read fresh every
+/// time: a batch run adding several games in one sitting needs each check to
+/// see the ones added earlier in the same batch.
 export function loadGamesData() {
-  delete require.cache[require.resolve(GAMES_PATH)];
-  return require(GAMES_PATH);
+  return store.byCategory(store.listAll(db()));
+}
+
+/// Every game as a flat list in catalog order (what catalog.snapshot.json holds).
+export function listGames() {
+  return store.listAll(db());
+}
+
+/// The catalog as catalog.snapshot.json text (one game per line).
+export function catalogSnapshot() {
+  return store.snapshotText(store.listAll(db()));
 }
 
 /// { dupeGame } if appId is already listed anywhere; { collisions: [...] }
@@ -177,53 +207,21 @@ export function checkConflicts(appId, depots, gamesData) {
   return { dupeGame, collisions };
 }
 
-/// Surgical insert: one compact-JSON line into the right array in games.js,
-/// matching the file's existing hand-written format so the diff stays
-/// minimal (not a full reformat of all ~170 other entries).
+/// Appends a game to the catalog (throws if the appid is already there).
 export function insertGameEntry(category, entry) {
-  const varName = CATEGORY_ARRAY[category];
-  if (!varName) throw new Error(`unknown category: ${category}`);
-  const entryLine = '  ' + JSON.stringify(entry);
-
-  const text = readFileSync(GAMES_PATH, 'utf8');
-  const lines = text.split('\n');
-  const startIdx = lines.findIndex((l) => l.trim() === `const ${varName} = [`);
-  if (startIdx === -1) throw new Error(`couldn't find "const ${varName} = [" in games.js`);
-  let endIdx = startIdx + 1;
-  while (lines[endIdx].trim() !== '];') endIdx++;
-
-  if (endIdx > startIdx + 1) {
-    const lastEntryIdx = endIdx - 1;
-    if (!lines[lastEntryIdx].trimEnd().endsWith(',')) lines[lastEntryIdx] = lines[lastEntryIdx].replace(/\s*$/, ',');
-  }
-  lines.splice(endIdx, 0, entryLine);
-  writeFileSync(GAMES_PATH, lines.join('\n'));
+  if (!CATEGORY_ARRAY[category]) throw new Error(`unknown category: ${category}`);
+  store.insert(db(), { ...entry, category });
 }
 
-/// Rewrites one games.js entry (one JSON object per line, see insertGameEntry).
-/// `fn` gets a copy and returns the new entry, or null to remove the game.
-/// Same category keeps the line in place; a new category moves it to the end
-/// of that array. Returns the previous entry.
+/// Rewrites one game. `fn` gets a copy and returns the new entry, or null to
+/// remove the game. Same category keeps the position; a new category moves it
+/// to the end of the list. Returns the previous entry.
 export function editGameEntry(id, fn) {
-  const lines = readFileSync(GAMES_PATH, 'utf8').split('\n');
-  // Anchored on the line start: a depot id inside another entry can equal this appid.
-  const idx = lines.findIndex((l) => l.startsWith(`  {"id":${JSON.stringify(String(id))},`));
-  if (idx === -1) throw new Error(`appid ${id} not in games.js`);
-  const old = JSON.parse(lines[idx].trim().replace(/,$/, ''));
-  const next = fn({ ...old });
-  if (next && next.category === old.category) {
-    lines[idx] = '  ' + JSON.stringify(next) + (lines[idx].trimEnd().endsWith(',') ? ',' : '');
-    writeFileSync(GAMES_PATH, lines.join('\n'));
-    return old;
-  }
-  lines.splice(idx, 1); // a now-trailing comma before "];" is valid JS
-  writeFileSync(GAMES_PATH, lines.join('\n'));
-  if (next) insertGameEntry(next.category, next);
-  return old;
+  return store.edit(db(), String(id), fn);
 }
 
 /// Games removed from the catalog on the VPS (Discord admin panel), so Game
-/// Adder's deploy merge doesn't resurrect them from a stale local games.js.
+/// Adder's deploy merge doesn't resurrect them from a stale local catalog.
 export const REMOVED_GAMES_PATH = join(import.meta.dirname, '..', '..', 'games-removed.json');
 
 /// Copies the parsed archive's .lua/.manifest files into the local

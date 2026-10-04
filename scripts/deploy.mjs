@@ -1,7 +1,8 @@
 // One-command deploy to the VPS. The VPS is the source of truth for the
-// catalog: games.js is edited there by Game Adder / the bot's /add, so it is
-// always pulled first and never uploaded. Everything else listed in CODE is
-// packed into one tarball, unpacked into a staging dir on the VPS, syntax-
+// catalog: it lives in the VPS database and is edited there by Game Adder / the
+// bot's /add, so it is never uploaded; after a server deploy its current state
+// is written to catalog.snapshot.json (commit it: history of catalog changes).
+// Everything listed in CODE is packed into one tarball, unpacked into a staging dir on the VPS, syntax-
 // checked there, and only then copied over the live files (each replaced file
 // goes into .bak-<ts>.tgz; the newest 3 archives are kept), then pm2 restarts.
 //   node scripts/deploy.mjs                  server only
@@ -25,7 +26,7 @@ const SITE_DIR = '/var/www/grimunlocked.cc';
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOT_ROOT = path.join(ROOT, '..', 'DiscordBot');
 const SITE_ROOT = path.join(ROOT, '..', 'NovaWebsite');
-const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js'];
+const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'mods.js', 'scripts/catalog-cli.mjs', 'scripts/lib/gameZip.mjs', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js'];
 const BOT_CODE = ['index.js', 'deploy-commands.js', 'package.json', 'package-lock.json', 'knowledge.md', 'commands', 'lib'];
 
 const args = new Set(process.argv.slice(2));
@@ -55,25 +56,16 @@ try {
   const steps = ['set -e', `mkdir -p ${remoteTmp} && mv /tmp/${tag}-*.tgz ${remoteTmp}/ && cd ${remoteTmp}`];
 
   if (doServer) {
-    // 1. Catalog: VPS wins.
-    if (!dry) {
-      scp([`${HOST}:${SERVER_DIR}/games.js`, path.join(ROOT, 'games.js')]);
-      const dirty = execFileSync('git', ['-C', ROOT, 'status', '--porcelain', 'games.js'], { encoding: 'utf8' }).trim();
-      console.log(dirty ? 'games.js pulled from the VPS (changed — commit it)' : 'games.js already matches the VPS');
-    }
-
-    // 2. Server code: stage, check, swap, restart.
     uploads.push(pack(ROOT, CODE, 'server'));
     steps.push(
       `mkdir server && tar xzf ${tag}-server.tgz -C server --no-same-owner`,
       `(cd server && for f in $(find . -name '*.js' -not -path './node_modules/*'); do node --check "$f"; done)`,
       `cmp -s server/package-lock.json ${SERVER_DIR}/package-lock.json && lock=same || lock=changed`,
-      // One archive of what is about to be replaced (games.js too: Game Adder edits it on the VPS).
-      `(cd ${SERVER_DIR} && tar czf .bak-${ts}.tgz $(for f in ${CODE.join(' ')} games.js; do [ -e "$f" ] && echo "$f"; done) && ls -1t .bak-*.tgz | tail -n +4 | xargs -r rm -f)`,
+      // One archive of what is about to be replaced.
+      `(cd ${SERVER_DIR} && tar czf .bak-${ts}.tgz $(for f in ${CODE.join(' ')}; do [ -e "$f" ] && echo "$f"; done) && ls -1t .bak-*.tgz | tail -n +4 | xargs -r rm -f)`,
       `cp -r server/. ${SERVER_DIR}/`,
       `if [ $lock = changed ]; then (cd ${SERVER_DIR} && npm ci --omit=dev 2>&1 | tail -2); fi`,
       'pm2 restart grim-server --update-env > /dev/null && echo "server restarted"',
-      // Newest 3 backups per file (games.js too: Game Adder makes them).
     );
   }
 
@@ -122,6 +114,12 @@ try {
     } catch (e) {
       console.log(e.stdout ?? '');
       throw e;
+    }
+    if (doServer) {
+      // The VPS catalog, as one game per line, next to the code.
+      writeFileSync(path.join(ROOT, 'catalog.snapshot.json'), ssh(`cd ${SERVER_DIR} && node scripts/catalog-cli.mjs export`));
+      const dirty = execFileSync('git', ['-C', ROOT, 'status', '--porcelain', 'catalog.snapshot.json'], { encoding: 'utf8' }).trim();
+      console.log(dirty ? 'catalog.snapshot.json updated from the VPS (changed — commit it)' : 'catalog.snapshot.json matches the VPS');
     }
   }
 } finally {

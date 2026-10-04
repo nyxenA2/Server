@@ -152,7 +152,7 @@ router.post('/api/bot-admin/games/reload', (_req, res) => {
   try {
     res.json({ success: true, counts: reloadGamesNow() });
   } catch (e) {
-    res.status(500).json({ error: `games.js не перечитался: ${e.message}` });
+    res.status(500).json({ error: `каталог не перечитался: ${e.message}` });
   }
 });
 

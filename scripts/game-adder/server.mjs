@@ -9,7 +9,7 @@
 // each (reusing scripts/lib/gameZip.mjs, same as the CLI) and holds the
 // extracted files server-side keyed by a token → the human edits
 // name/category/online per game in a table → /api/commit writes them all
-// into games.js + stages the files → /api/deploy (optional, needs the VPS
+// into the local catalog (SQLite) + stages the files → /api/deploy (optional, needs the VPS
 // key's passphrase — typed once and optionally remembered, see
 // lib/vpsSecret.mjs for where/how) scp's everything up and hits
 // /api/admin/reload-games — no pm2 restart.
@@ -20,11 +20,10 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import {
   extractAndParseZip, fetchSteamInfo, loadGamesData, checkConflicts,
   insertGameEntry, stageFiles, cleanupExtractDir, extractOnlineContent, CATEGORY_ARRAY,
-  STORAGE_LUA_DIR, STORAGE_MANIFEST_DIR, STORAGE_ONLINE_DIR, STORAGE_EXCLUSIVE_DIR, GAMES_PATH,
+  STORAGE_LUA_DIR, STORAGE_MANIFEST_DIR, STORAGE_ONLINE_DIR, STORAGE_EXCLUSIVE_DIR,
 } from '../lib/gameZip.mjs';
 import { hasSavedPassphrase, savePassphrase, loadPassphrase } from './lib/vpsSecret.mjs';
 
@@ -210,32 +209,19 @@ app.post('/api/deploy', async (req, res) => {
       }
     }
 
-    // The VPS games.js is the source of truth: the Discord admin panel adds,
-    // edits (category, online) and removes games there directly. Start from
-    // it and add only the games this copy has that it lacks — minus ones
-    // removed via Discord (games-removed.json), which would otherwise come back.
+    // The VPS catalog is the source of truth: the Discord admin panel adds,
+    // edits (category, online) and removes games there directly. Add only the
+    // games this copy has that it lacks — minus ones removed via Discord
+    // (games-removed.json), which would otherwise come back.
     // ponytail: a game deleted only locally stays on the VPS — remove it from the Discord panel.
-    const remoteGames = join(scratch, 'games.js');
-    const removedPath = join(scratch, 'games-removed.json');
-    execFileSync('scp', [...sshOpts, `${VPS_HOST}:${VPS_DIR}/games.js`, remoteGames]);
-    try { execFileSync('scp', [...sshOpts, `${VPS_HOST}:${VPS_DIR}/games-removed.json`, removedPath]); } catch { /* none removed yet */ }
-    const removed = new Set(existsSync(removedPath) ? JSON.parse(readFileSync(removedPath, 'utf8')) : []);
-    const local = loadGamesData();
-    const remote = createRequire(import.meta.url)(remoteGames);
-    const remoteIds = new Set(Object.values(CATEGORY_ARRAY).flatMap((v) => remote[v].map((g) => g.id)));
-    writeFileSync(GAMES_PATH, readFileSync(remoteGames));
-    for (const [category, varName] of Object.entries(CATEGORY_ARRAY)) {
-      for (const g of local[varName]) {
-        if (remoteIds.has(g.id) || removed.has(g.id)) continue;
-        insertGameEntry(category, g);
-        log.push(`New: ${g.name} (${g.id})`);
-      }
-    }
+    const ssh = (cmd, input) => execFileSync('ssh', [...sshOpts, VPS_HOST, cmd], { input, encoding: 'utf8' });
+    const remoteIds = new Set(JSON.parse(ssh(`cd ${VPS_DIR} && node scripts/catalog-cli.mjs export`)).games.map((g) => g.id));
+    const removed = new Set(JSON.parse(ssh(`cat ${VPS_DIR}/games-removed.json 2>/dev/null || echo '[]'`)));
+    const fresh = Object.values(loadGamesData()).flat().filter((g) => !remoteIds.has(g.id) && !removed.has(g.id));
+    for (const g of fresh) log.push(`New: ${g.name} (${g.id})`);
+    if (fresh.length > 0) ssh(`cd ${VPS_DIR} && node scripts/catalog-cli.mjs add`, JSON.stringify(fresh));
 
-    log.push('Uploading games.js...');
-    execFileSync('scp', [...sshOpts, GAMES_PATH, `${VPS_HOST}:${VPS_DIR}/games.js`]);
-
-    log.push('Reloading games.js on the server (no restart)...');
+    log.push('Reloading the catalog on the server (no restart)...');
     const env = {};
     for (const line of readFileSync(join(import.meta.dirname, '..', '..', '.env'), 'utf8').split('\n')) {
       const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
