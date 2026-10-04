@@ -11,8 +11,29 @@ const { catalog, userCanDownloadApp, withDescs } = require('../lib/catalog');
 
 const router = express.Router();
 
-router.get('/api/games', (_req, res) => {
-  res.json(withDescs(catalog.standardGames));
+// `?slim=1` leaves the depot lists out (about 70% of the bytes): the launcher
+// asks for a game's depots when it installs it, GET /api/game-depots/:appId.
+// Without it the answer is exactly what older launchers expect.
+const listOf = (req, games) => {
+  const list = withDescs(games);
+  return req.query.slim === '1' ? list.map(({ depots: _depots, ...g }) => g) : list;
+};
+
+router.get('/api/games', (req, res) => {
+  res.json(listOf(req, catalog.standardGames));
+});
+
+// The manifests of one game, for installing it. Same exposure as the lists
+// (standard: public; the gated sections: any logged-in account); the files
+// themselves stay behind the tier check of the download token.
+router.get('/api/game-depots/:appId', (req, res) => {
+  const { appId } = req.params;
+  if (!/^\d+$/.test(appId)) return res.status(400).json({ error: 'Invalid appId' });
+  const game = [...catalog.standardGames, ...catalog.uniqueGames, ...catalog.adultGames, ...catalog.exclusiveGames]
+    .find((g) => g.id === appId);
+  if (!game) return res.status(404).json({ error: 'Unknown game' });
+  if (game.category !== 'standard' && !requireAuth(req, res)) return;
+  res.json({ depots: game.depots ?? [] });
 });
 
 // Public showcase for the marketing site — id/name/category only, no
@@ -35,7 +56,7 @@ router.get('/api/unique-games', (req, res) => {
   if (!user) return;
   user = freshUser(user);
   res.json({
-    games:       withDescs(catalog.uniqueGames),
+    games:       listOf(req, catalog.uniqueGames),
     canDownload: ['PRO', 'MAX', 'STAFF'].includes(user.tier),
     userTier:    user.tier,
   });
@@ -45,14 +66,14 @@ router.get('/api/adult-games', (req, res) => {
   let user = requireAuth(req, res);
   if (!user) return;
   user = freshUser(user);
-  res.json({ games: withDescs(catalog.adultGames), canDownload: ['VIP', 'PRO', 'MAX', 'STAFF'].includes(user.tier), userTier: user.tier });
+  res.json({ games: listOf(req, catalog.adultGames), canDownload: ['VIP', 'PRO', 'MAX', 'STAFF'].includes(user.tier), userTier: user.tier });
 });
 
 router.get('/api/exclusive-games', (req, res) => {
   let user = requireAuth(req, res);
   if (!user) return;
   user = freshUser(user);
-  res.json({ games: withDescs(catalog.exclusiveGames), canDownload: ['MAX'].includes(user.tier), userTier: user.tier });
+  res.json({ games: listOf(req, catalog.exclusiveGames), canDownload: ['MAX'].includes(user.tier), userTier: user.tier });
 });
 
 

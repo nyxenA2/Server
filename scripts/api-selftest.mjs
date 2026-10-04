@@ -150,9 +150,17 @@ try {
   assert.ok(Array.isArray(games) && games.length > 10 && games[0].id && games[0].depots); ok('/api/games');
   assert.ok((await call('GET', '/api/games-showcase')).body.every((g) => Object.keys(g).sort().join() === 'category,id,name')); ok('showcase has no depots');
   assert.ok(Array.isArray((await call('GET', '/api/mods')).body.mods)); ok('/api/mods');
+  const slim = (await call('GET', '/api/games?slim=1')).body;
+  assert.equal(slim.length, games.length); assert.ok(slim.every((g) => !('depots' in g))); ok('/api/games?slim=1 leaves depots out');
+  const withDepots = games.find((g) => g.depots?.length);
+  assert.deepEqual((await call('GET', `/api/game-depots/${withDepots.id}`)).body.depots, withDepots.depots); ok('game-depots returns the manifests of a standard game');
+  assert.equal((await call('GET', '/api/game-depots/abc')).status, 400); assert.equal((await call('GET', '/api/game-depots/1')).status, 404); ok('game-depots: bad and unknown appId');
+  assert.equal((await call('GET', `/api/game-depots/${exclusiveGames[0].id}`)).status, 401); ok('game-depots: gated sections need a login');
   const free = (await reg('apitest-c@selftest.local', 'pass12345', 'hw-c')).body.token;
   const unique = (await call('GET', '/api/unique-games', { token: free })).body;
   assert.equal(unique.canDownload, false); assert.equal(unique.userTier, 'FREE'); ok('FREE cannot download unique games');
+  assert.ok((await call('GET', '/api/unique-games?slim=1', { token: free })).body.games.every((g) => !('depots' in g))); ok('gated lists honour slim');
+  assert.equal((await call('GET', `/api/game-depots/${exclusiveGames[0].id}`, { token: free })).status, 200); ok('game-depots: a logged-in account gets them');
   const adult = (await call('GET', '/api/adult-games', { token: A })).body;
   assert.equal(adult.canDownload, true); ok('VIP can download adult games');
   const adultId = adult.games[0].id;
