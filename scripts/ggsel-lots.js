@@ -1,6 +1,6 @@
 // Creates/updates the Nova Launcher lots on GGsel and tops their stock back up to
 // STOCK. Run on the VPS: cd /root/nova-server && node scripts/ggsel-lots.js
-// Covers are read from /root/nova-server/gg-covers/. Prints the GGSEL_GOODS mapping.
+// Covers are read from /root/nova-server/gg-covers/ (local copies: Server/gg-covers/, gitignored). Prints the GGSEL_GOODS mapping.
 const fs = require('fs');
 const { call } = require('./ggsel-lib');
 const KEY = process.env.GGSEL_API_KEY;

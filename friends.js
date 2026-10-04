@@ -48,6 +48,10 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     const line = `data: ${JSON.stringify(event)}\n\n`;
     for (const res of set) res.write(line);
   }
+  function sendAll(event) {
+    const line = `data: ${JSON.stringify(event)}\n\n`;
+    for (const set of streams.values()) for (const res of set) res.write(line);
+  }
   const refreshFriendsOf = (email) => { for (const f of friendsOf(email)) send(f, { type: 'friends' }); };
 
   app.get('/api/events', (req, res) => {
@@ -377,5 +381,5 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     for (const s of db.expiredOpenCoopSessions()) closeSession(s, 'expired');
   }, 5 * 1000).unref();
 
-  return { send, statusOf, gameOf, avatarUrl }; // reused by rooms.js
+  return { send, sendAll, statusOf, gameOf, avatarUrl }; // reused by rooms.js and server.js
 };

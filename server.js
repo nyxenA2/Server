@@ -199,6 +199,7 @@ function userCanDownloadApp(user, appId) {
 }
 
 const tooLong = (v, n) => typeof v === 'string' && v.length > n;
+const EMAIL_RE = /^[^\s@/\\]+@[^\s@/\\]+\.[^\s@/\\]+$/;
 
 const loginLocked    = db.loginLocked;
 const noteLoginFail   = db.noteLoginFail;
@@ -286,6 +287,14 @@ function freeHwidForClaim(hwid, claimantEmail) {
   return true;
 }
 
+// refreshUserStatus on a copy, persisted (saveUser skips the write when
+// nothing changed), with the tier uppercased the way every reader expects.
+function freshUser(user) {
+  const u = refreshUserStatus({ ...user });
+  u.tier = String(u.tier).toUpperCase();
+  return db.saveUser(u);
+}
+
 function refreshUserStatus(user) {
   const now = Date.now();
   // STAFF is the only tier that's meant to never expire (internal accounts,
@@ -312,6 +321,8 @@ app.post('/api/register', authLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Missing fields' });
   if (tooLong(email, 254) || tooLong(password, 200) || tooLong(hwid, 256) || tooLong(referral_code, 64))
     return res.status(400).json({ error: 'Field too long' });
+  if (!EMAIL_RE.test(email))
+    return res.status(400).json({ error: 'Invalid email address' });
   if (password.length < 8)
     return res.status(400).json({ error: 'Password too short (min 8)' });
   if (db.getUserByEmail(email))
@@ -465,8 +476,7 @@ app.post('/api/send-verify-email', codeLimiter, async (req, res) => {
   const { new_email } = req.body;
 
   const targetEmail = new_email ? String(new_email).trim().toLowerCase() : (user.contact_email || user.email);
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(targetEmail))
+  if (tooLong(targetEmail, 254) || !EMAIL_RE.test(targetEmail))
     return res.status(400).json({ error: 'Invalid email address' });
   if (user.email_verified === 1 && !new_email)
     return res.status(400).json({ error: 'Email already verified' });
@@ -769,7 +779,6 @@ app.post('/api/activate-key', authLimiter, async (req, res) => {
     return res.status(403).json({ error: 'Email not verified' });
   const raw = req.body.key_code ?? req.body.key ?? null;
   if (!raw || String(raw).trim() === '') {
-    console.log('[KEY] Нет key_code в теле запроса:', req.body);
     return res.status(400).json({ error: 'Missing key_code' });
   }
   const key_code = String(raw).trim().toUpperCase();
@@ -923,9 +932,7 @@ app.get('/api/rentals', (req, res) => {
 app.get('/api/user-status', (req, res) => {
   let user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
-  user = refreshUserStatus({ ...user });
-  user.tier = user.tier.toUpperCase();
-  db.saveUser(user);
+  user = freshUser(user);
   // The caller's own Discord link, if /link + /verify-link ever completed.
   // Lookup by Discord id stays bot-only; this direction is the account
   // asking about itself, which is what the web profile page shows.
@@ -1455,7 +1462,7 @@ app.post('/api/bot-admin/user/delete', (req, res) => {
   if (!backup) return res.status(404).json({ error: 'Пользователь не найден' });
   const dir = path.join(__dirname, 'backups');
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, `deleted-user-${user.email}-${Date.now()}.json`);
+  const file = path.join(dir, `deleted-user-${user.email.replace(/[^\w@.+-]/g, '_')}-${Date.now()}.json`);
   fs.writeFileSync(file, JSON.stringify(backup, null, 2));
   res.json({ success: true, email: user.email, backup: path.basename(file) });
 });
@@ -1535,6 +1542,11 @@ app.post('/api/bot-admin/announce', (req, res) => {
 // последовательный прогрев fetchSteamDescsBatch (350мс на игру, может занимать
 // много минут на большом каталоге).
 const steamDescCache = db.getAllSteamDescs();
+let steamDescCount = Object.keys(steamDescCache).length;
+function cacheSteamDesc(id, desc) {
+  if (steamDescCache[id] === undefined) steamDescCount++;
+  steamDescCache[id] = desc;
+}
 
 async function fetchSteamDescsBatch(appIds) {
   const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -1549,9 +1561,9 @@ async function fetchSteamDescsBatch(appIds) {
       });
       const json = await r.json();
       const entry = json[String(id)] || json[id] || {};
-      steamDescCache[id] = (entry.data && entry.data.short_description) ? entry.data.short_description : null;
+      cacheSteamDesc(id, (entry.data && entry.data.short_description) ? entry.data.short_description : null);
     } catch (e) {
-      steamDescCache[id] = null;
+      cacheSteamDesc(id, null);
     }
     // Пишем сразу в SQLite, чтобы при следующем перезапуске уже скачанные
     // описания подхватились моментально, а не ждали повторного прогрева.
@@ -1579,12 +1591,10 @@ setTimeout(async () => {
   } catch(e) { console.error('[STEAM] Ошибка prefetch:', e.message); }
 }, 1000);
 
+const withDescs = (games) => games.map((g) => ({ ...g, description: g.description || steamDescCache[g.id] || null }));
+
 app.get('/api/games', (_req, res) => {
-  const games = standardGames.map(g => ({
-    ...g,
-    description: g.description || steamDescCache[g.id] || null,
-  }));
-  res.json(games);
+  res.json(withDescs(standardGames));
 });
 
 // Public showcase for the marketing site — id/name/category only, no
@@ -1605,11 +1615,9 @@ app.get('/api/games-showcase', (_req, res) => {
 app.get('/api/unique-games', (req, res) => {
   let user = requireAuth(req, res);
   if (!user) return;
-  user = refreshUserStatus({ ...user });
-  user.tier = user.tier.toUpperCase();
-  db.saveUser(user);
+  user = freshUser(user);
   res.json({
-    games:       uniqueGames.map(function(g) { return Object.assign({}, g, { description: g.description || steamDescCache[g.id] || null }); }),
+    games:       withDescs(uniqueGames),
     canDownload: ['PRO', 'MAX', 'STAFF'].includes(user.tier),
     userTier:    user.tier,
   });
@@ -1618,22 +1626,18 @@ app.get('/api/unique-games', (req, res) => {
 app.get('/api/adult-games', (req, res) => {
   let user = requireAuth(req, res);
   if (!user) return;
-  user = refreshUserStatus({ ...user });
-  user.tier = user.tier.toUpperCase();
-  db.saveUser(user);
-  res.json({ games: adultGames.map(function(g) { return Object.assign({}, g, { description: g.description || steamDescCache[g.id] || null }); }), canDownload: ['VIP', 'PRO', 'MAX', 'STAFF'].includes(user.tier), userTier: user.tier });
+  user = freshUser(user);
+  res.json({ games: withDescs(adultGames), canDownload: ['VIP', 'PRO', 'MAX', 'STAFF'].includes(user.tier), userTier: user.tier });
 });
 
 app.get('/api/exclusive-games', (req, res) => {
   let user = requireAuth(req, res);
   if (!user) return;
-  user = refreshUserStatus({ ...user });
-  user.tier = user.tier.toUpperCase();
-  db.saveUser(user);
-  res.json({ games: exclusiveGames.map(function(g) { return Object.assign({}, g, { description: g.description || steamDescCache[g.id] || null }); }), canDownload: ['MAX'].includes(user.tier), userTier: user.tier });
+  user = freshUser(user);
+  res.json({ games: withDescs(exclusiveGames), canDownload: ['MAX'].includes(user.tier), userTier: user.tier });
 });
 
-setInterval(() => db.pruneExpiredDownloadTokens(), 5 * 60 * 1000);
+setInterval(() => { db.pruneExpiredDownloadTokens(); db.pruneLoginFails(); }, 5 * 60 * 1000);
 
 const downloadTokenLimiter = rateLimit({ windowMs: 60*1000, max: 30, message: { error: 'Too many token requests' } });
 
@@ -1659,7 +1663,7 @@ app.post('/api/download-token', downloadTokenLimiter, (req, res) => {
   res.json({ dt, expires_in: 300 });
 });
 
-app.get('/api/online-files/:appId', (req, res) => {
+app.get('/api/online-files/:appId', async (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
   if (!deviceMatches(req))
@@ -1677,22 +1681,15 @@ app.get('/api/online-files/:appId', (req, res) => {
   const onlineDir = EXCLUSIVE_IDS.has(String(appId))
     ? path.join(storagePath, 'exclusive', appId)
     : path.join(storagePath, 'Online', appId);
-  if (!fs.existsSync(onlineDir))
-    return res.status(404).json({ error: 'No online files for this game' });
-  function collectFiles(dir, baseDir) {
-    let files = [];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) files = files.concat(collectFiles(full, baseDir));
-      else files.push(path.relative(baseDir, full));
-    }
-    return files;
-  }
+  let entries;
   try {
-    res.json({ files: collectFiles(onlineDir, onlineDir) });
-  } catch {
-    res.status(500).json({ error: 'Failed to read online files' });
+    entries = await fs.promises.readdir(onlineDir, { recursive: true, withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return res.status(404).json({ error: 'No online files for this game' });
+    return res.status(500).json({ error: 'Failed to read online files' });
   }
+  const files = entries.filter((e) => !e.isDirectory()).map((e) => path.relative(onlineDir, path.join(e.parentPath, e.name)));
+  res.json({ files });
 });
 
 const staticOptions = { dotfiles: 'deny', index: false, redirect: false };
@@ -1871,15 +1868,15 @@ app.use('/storage',  fileGate, serveStorage);
 app.use('/files',    fileGate, serveStorage);
 app.use('/download', fileGate, serveStorage);
 
+// Read once at boot; /api/admin/update-manifest is the only writer and
+// refreshes this copy too, so the launcher's update checks never touch disk.
+const manifestPath = path.join(__dirname, 'update-manifest.json');
+let updateManifest = null;
+try { updateManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch {}
+
 app.get('/api/latest-version', (_req, res) => {
-  const manifestPath = path.join(__dirname, 'update-manifest.json');
-  if (!fs.existsSync(manifestPath))
-    return res.status(404).json({ error: 'No update manifest' });
-  try {
-    res.json(JSON.parse(fs.readFileSync(manifestPath, 'utf8')));
-  } catch {
-    res.status(500).json({ error: 'Failed to read manifest' });
-  }
+  if (!updateManifest) return res.status(404).json({ error: 'No update manifest' });
+  res.json(updateManifest);
 });
 
 app.post('/api/admin/update-manifest', adminLimiter, (req, res) => {
@@ -1901,10 +1898,9 @@ app.post('/api/admin/update-manifest', adminLimiter, (req, res) => {
     pub_date: pub_date || new Date().toISOString(),
     signature: signature || '',
   };
-  const manifestPath = path.join(__dirname, 'update-manifest.json');
-  let prevVersion = null;
-  try { prevVersion = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).version; } catch {}
+  const prevVersion = updateManifest?.version ?? null;
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  updateManifest = manifest;
   console.log(`[UPDATE] Манифест обновлён до v${version}`);
   // Re-posting the same version (e.g. to fix the signature) must not re-announce it.
   if (prevVersion !== version) {
@@ -1954,14 +1950,8 @@ function isNewerVersion(latest, current) {
 // {version, notes, pub_date, url, signature} JSON it expects. :target/:arch
 // are unused for now — only a single Windows x86_64 build is published.
 app.get('/updater/:target/:arch/:currentVersion', (req, res) => {
-  const manifestPath = path.join(__dirname, 'update-manifest.json');
-  let manifest;
-  try {
-    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  } catch {
-    return res.status(204).send();
-  }
-  if (!manifest.url || !manifest.signature) return res.status(204).send();
+  const manifest = updateManifest;
+  if (!manifest?.url || !manifest.signature) return res.status(204).send();
   if (!isNewerVersion(manifest.version, req.params.currentVersion)) return res.status(204).send();
   res.json({
     version: manifest.version,
@@ -2014,7 +2004,7 @@ app.get('/api/steam-desc/:appId', async (req, res) => {
   // else is answered from cache or with null, never fetched or stored.
   if (!KNOWN_APP_IDS.has(String(appId)) && steamDescCache[appId] === undefined)
     return res.json({ description: null });
-  if (Object.keys(steamDescCache).length >= STEAM_DESC_CACHE_MAX && steamDescCache[appId] === undefined)
+  if (steamDescCount >= STEAM_DESC_CACHE_MAX && steamDescCache[appId] === undefined)
     return res.json({ description: null });
 
   if (steamDescCache[appId] !== undefined) {
@@ -2032,10 +2022,10 @@ app.get('/api/steam-desc/:appId', async (req, res) => {
     const desc = (appData?.success && appData.data?.short_description)
       ? appData.data.short_description
       : null;
-    steamDescCache[appId] = desc; 
+    cacheSteamDesc(appId, desc);
     return res.json({ description: desc });
   } catch {
-    steamDescCache[appId] = null;
+    cacheSteamDesc(appId, null);
     return res.json({ description: null });
   }
 });
@@ -2083,10 +2073,15 @@ app.get('/plugins/public-key', (_req, res) => {
 // deployed, never a sibling NovaLauncher checkout, so this must NOT depend
 // on scanning a ../NovaLauncher/plugins dir on disk (that's dev-machine-only).
 const pluginDownloadsDir = path.join(__dirname, 'plugin-downloads');
-app.get('/plugins/list', (_req, res) => {
+let pluginIndex = { mtimeMs: -1, data: [] };
+app.get('/plugins/list', async (_req, res) => {
+  const file = path.join(pluginDownloadsDir, 'index.json');
   try {
-    const index = JSON.parse(fs.readFileSync(path.join(pluginDownloadsDir, 'index.json'), 'utf8'));
-    res.json(index);
+    const { mtimeMs } = await fs.promises.stat(file);
+    if (mtimeMs !== pluginIndex.mtimeMs) {
+      pluginIndex = { mtimeMs, data: JSON.parse(await fs.promises.readFile(file, 'utf8')) };
+    }
+    res.json(pluginIndex.data);
   } catch {
     res.json([]);
   }
@@ -2141,6 +2136,7 @@ app.post('/license/validate', authLimiter, (req, res) => {
 const friends = require('./friends')(app, { db, requireAuth });
 // Plan/sapphire/quota changes reach the launcher's account chip as a push.
 db.setOnStatusChange((email) => friends.send(email, { type: 'status' }));
+db.setOnNotification(() => friends.sendAll({ type: 'notification' }));
 // P2P rooms + WebRTC signaling + TURN credentials (rides friends' SSE stream).
 require('./rooms')(app, { requireAuth, isDiscordBot, db, friends, gameName: (id) => GAME_NAMES.get(String(id)) });
 

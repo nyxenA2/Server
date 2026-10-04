@@ -75,7 +75,7 @@ try {
   await call('POST', '/api/friends/block', c, { nickname: 'Nicka' });
   assert.equal((await call('POST', '/api/friends/request', a, { nickname: 'Nickc' })).body.status, 'pending');
   assert.equal((await call('GET', '/api/friends', c)).body.incoming.length, 0);
-  assert.deepEqual((await call('GET', '/api/friends', c)).body.blocked, [{ nickname: 'Nicka' }]);
+  assert.deepEqual((await call('GET', '/api/friends', c)).body.blocked.map((x) => x.nickname), ['Nicka']);
 
   // invite rules: friends only, not dnd, remoteplay only
   assert.equal((await call('POST', '/api/coop/invite', a, { nickname: 'Nickc' })).status, 403);

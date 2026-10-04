@@ -10,3 +10,4 @@ grim.db-shm
 grim.db-wal
 update-manifest.json
 backups/
+gg-covers/

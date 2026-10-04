@@ -656,6 +656,10 @@ function noteLoginFail(email, max = 8, lockMs = 15 * 60 * 1000) {
   stmtUpsertLoginFail.run({ email, count, until });
 }
 function clearLoginFail(email) { stmtDeleteLoginFail.run(email); }
+// Expired lockouts only: a live counter (count > 0) must survive, or the
+// prune itself would reset the 8-try budget every interval.
+const stmtPruneLoginFails = db.prepare('DELETE FROM login_fails WHERE count = 0 AND until < ?');
+function pruneLoginFails() { stmtPruneLoginFails.run(Date.now()); }
 
 const stmtGetCodeFail    = db.prepare('SELECT count FROM code_fails WHERE email = ?');
 const stmtUpsertCodeFail = db.prepare(`
@@ -728,6 +732,7 @@ const stmtGetDiscordLinkByEmail = db.prepare(
   'SELECT discord_id, linked_at FROM discord_links WHERE email = ? ORDER BY linked_at DESC LIMIT 1'
 );
 const stmtDeleteDiscordLink = db.prepare('DELETE FROM discord_links WHERE discord_id = ?');
+db.exec('CREATE INDEX IF NOT EXISTS discord_links_email ON discord_links (email)');
 
 function upsertLinkCode(discordId, email, code, expiresAt) {
   stmtUpsertLinkCode.run({ discord_id: discordId, email, code, expires_at: expiresAt });
@@ -806,10 +811,14 @@ db.exec(`
 `);
 const stmtInsertNotification = db.prepare('INSERT INTO notifications (kind, title, body, created_at) VALUES (?, ?, ?, ?)');
 const stmtListNotifications = db.prepare('SELECT id, kind, title, body, created_at FROM notifications ORDER BY id DESC LIMIT ?');
+let onNotification = null;
+function setOnNotification(fn) { onNotification = fn; }
 function addNotification(kind, title, body) {
   const created_at = Date.now();
   const { lastInsertRowid } = stmtInsertNotification.run(kind, title, body, created_at);
-  return { id: Number(lastInsertRowid), kind, title, body, created_at };
+  const n = { id: Number(lastInsertRowid), kind, title, body, created_at };
+  if (onNotification) { try { onNotification(n); } catch {} }
+  return n;
 }
 function listNotifications(limit = 50) { return stmtListNotifications.all(limit); }
 
@@ -944,13 +953,13 @@ function savePayoutSettings(email, s) { stmtUpsertPayoutSettings.run({ email, ..
 
 module.exports = {
   init,
-  addNotification, listNotifications,
+  addNotification, listNotifications, setOnNotification,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, rebindHwid, getUserByReferralCode, isReferralCodeTaken,
   saveUser, setOnStatusChange, createUser, deleteUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
   getKey, saveKey, getAllKeys, activateKeyTx,
   getReferralPayouts, getReferralEarnings,
   recordGameActivation, recordUserActivation, getUserActivations, syncUserLibrary, getTopGames,
-  loginLocked, noteLoginFail, clearLoginFail,
+  loginLocked, noteLoginFail, clearLoginFail, pruneLoginFails,
   noteCodeFail, clearCodeFail,
   isDownloadTokenUsed, markDownloadTokenUsed, pruneExpiredDownloadTokens,
   getAllSteamDescs, saveSteamDesc,
