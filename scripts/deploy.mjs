@@ -25,7 +25,7 @@ const SITE_DIR = '/var/www/grimunlocked.cc';
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOT_ROOT = path.join(ROOT, '..', 'DiscordBot');
 const SITE_ROOT = path.join(ROOT, '..', 'NovaWebsite');
-const CODE = ['server.js', 'db.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js'];
+const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js'];
 const BOT_CODE = ['index.js', 'deploy-commands.js', 'package.json', 'package-lock.json', 'knowledge.md', 'commands', 'lib'];
 
 const args = new Set(process.argv.slice(2));
