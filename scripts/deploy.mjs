@@ -3,7 +3,7 @@
 // always pulled first and never uploaded. Everything else listed in CODE is
 // packed into one tarball, unpacked into a staging dir on the VPS, syntax-
 // checked there, and only then copied over the live files (each replaced file
-// keeps a .bak-<ts>; the newest 3 per file are kept), then pm2 restarts.
+// goes into .bak-<ts>.tgz; the newest 3 archives are kept), then pm2 restarts.
 //   node scripts/deploy.mjs                  server only
 //   node scripts/deploy.mjs --bot            server + Discord bot
 //   node scripts/deploy.mjs --site           server + website (next build + upload)
@@ -25,7 +25,7 @@ const SITE_DIR = '/var/www/grimunlocked.cc';
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOT_ROOT = path.join(ROOT, '..', 'DiscordBot');
 const SITE_ROOT = path.join(ROOT, '..', 'NovaWebsite');
-const CODE = ['server.js', 'db.js', 'friends.js', 'rooms.js', 'package.json', 'package-lock.json', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js'];
+const CODE = ['server.js', 'db.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js'];
 const BOT_CODE = ['index.js', 'deploy-commands.js', 'package.json', 'package-lock.json', 'knowledge.md', 'commands', 'lib'];
 
 const args = new Set(process.argv.slice(2));
@@ -64,17 +64,16 @@ try {
 
     // 2. Server code: stage, check, swap, restart.
     uploads.push(pack(ROOT, CODE, 'server'));
-    const js = CODE.filter((f) => f.endsWith('.js'));
     steps.push(
       `mkdir server && tar xzf ${tag}-server.tgz -C server --no-same-owner`,
-      `(cd server && for f in ${js.join(' ')}; do node --check "$f"; done)`,
+      `(cd server && for f in $(find . -name '*.js' -not -path './node_modules/*'); do node --check "$f"; done)`,
       `cmp -s server/package-lock.json ${SERVER_DIR}/package-lock.json && lock=same || lock=changed`,
-      `(cd ${SERVER_DIR} && for f in ${CODE.join(' ')}; do if [ -f "$f" ]; then cp "$f" "$f.bak-${ts}"; fi; done)`,
+      // One archive of what is about to be replaced (games.js too: Game Adder edits it on the VPS).
+      `(cd ${SERVER_DIR} && tar czf .bak-${ts}.tgz $(for f in ${CODE.join(' ')} games.js; do [ -e "$f" ] && echo "$f"; done) && ls -1t .bak-*.tgz | tail -n +4 | xargs -r rm -f)`,
       `cp -r server/. ${SERVER_DIR}/`,
       `if [ $lock = changed ]; then (cd ${SERVER_DIR} && npm ci --omit=dev 2>&1 | tail -2); fi`,
       'pm2 restart grim-server --update-env > /dev/null && echo "server restarted"',
       // Newest 3 backups per file (games.js too: Game Adder makes them).
-      `(cd ${SERVER_DIR} && for f in ${CODE.join(' ')} games.js; do ls -1t "$f".bak-* 2>/dev/null | tail -n +4 | xargs -r rm -f; done)`,
     );
   }
 
