@@ -1,0 +1,5 @@
+# Repository content is LF; Windows checkouts no longer depend on core.autocrlf.
+* text=auto eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
