@@ -115,7 +115,8 @@ const standardGames = [
   {"id":"2884190","name":"Fight School Simulator","category":"standard","online":false,"depots":[{"id":"2884191","manifest":"7743612985375703714"},{"id":"2884192","manifest":"6447706703040492159"}]},
   {"id":"2879090","name":"NYO-NIN-JIMA -My New Life in Charge of a Tropical Island-","category":"standard","online":false,"depots":[{"id":"2879091","manifest":"3028311311489602636"}]},
   {"id":"463210","name":"State of Anarchy","category":"standard","online":false,"depots":[{"id":"463211","manifest":"8446080601621760144"},{"id":"463212","manifest":"3856906258531541722"},{"id":"463213","manifest":"1130079935007940971"}]},
-  {"id":"463220","name":"Dungeon of Zolthan","category":"standard","online":false,"depots":[{"id":"463221","manifest":"5640754345351923070"},{"id":"463222","manifest":"7650088419181628875"}]}
+  {"id":"463220","name":"Dungeon of Zolthan","category":"standard","online":false,"depots":[{"id":"463221","manifest":"5640754345351923070"},{"id":"463222","manifest":"7650088419181628875"}]},
+  {"id":"4000","name":"Garry's Mod","category":"standard","online":false,"depots":[{"id":"4001","manifest":"3226547651079390580"},{"id":"4002","manifest":"2510183397171235241"},{"id":"4003","manifest":"8946368975289723488"},{"id":"4004","manifest":"5056104591593369969"}]}
 ];
 
 const uniqueGames = [
