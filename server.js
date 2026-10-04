@@ -10,7 +10,6 @@ const helmet     = require('helmet');
 const bcrypt     = require('bcryptjs');
 const jwt        = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
-const nacl       = require('tweetnacl');
 const db = require('./db');
 // Populated by reloadGameData() below (called once at startup, and again by
 // /api/admin/reload-games) — `let`, not `const`, specifically so a game
@@ -33,26 +32,6 @@ if (!JWT_SECRET) {
 // and the download-token signing surface cryptographically independent without
 // needing a second secret in .env.
 const DOWNLOAD_TOKEN_KEY = crypto.createHash('sha256').update(`${JWT_SECRET}:download-token`).digest();
-
-// NovaLauncher plugin signing (gameengine / grimzapret
-// manifests). Public half must match PUBLIC_KEY_B64 in
-// NovaLauncher/src-tauri/src/plugins/trust.rs — regenerate both together.
-const signingSecretKey = process.env.SIGNING_SECRET_KEY
-  ? Uint8Array.from(Buffer.from(process.env.SIGNING_SECRET_KEY, 'base64'))
-  : null;
-const signingPublicKey = process.env.SIGNING_PUBLIC_KEY
-  ? Uint8Array.from(Buffer.from(process.env.SIGNING_PUBLIC_KEY, 'base64'))
-  : null;
-
-/** Must match canonical() in NovaLauncher/src-tauri/src/plugins/trust.rs exactly. */
-function canonicalManifest(m) {
-  return [m.id, m.name, m.version, m.entry, m.requiredTier, (m.permissions || []).join(','), m.contentHash].join('|');
-}
-function signManifest(canonical) {
-  if (!signingSecretKey) throw new Error('SIGNING_SECRET_KEY not set');
-  const sig = nacl.sign.detached(Buffer.from(canonical, 'utf8'), signingSecretKey);
-  return Buffer.from(sig).toString('base64');
-}
 
 db.init(path.join(__dirname, 'users.json'));
 
@@ -874,7 +853,7 @@ app.post('/api/redeem-sapphires', (_req, res) => {
 
 // Sapphire-paid temporary access to a gated section, independent of tier and
 // activation quota (games:install skips confirm-activation for these — see
-// NovaLauncher's ipc_guard.rs "games:rent"). Prices mirror the section's
+// NovaLauncher's engine.rs "games:rent"). Prices mirror the section's
 // entry tier: adult (VIP+) cheapest, exclusive (MAX+) priciest.
 // days: 0 = bought forever — stored as a rental that never expires, so every
 // existing "expires_at > now" access check covers it with no schema change.
@@ -1374,8 +1353,8 @@ app.post('/api/discord/unlink', discordBotLimiter, (req, res) => {
 // ─── Discord admin panel (DiscordBot/lib/adminPanel.js) ─────────────────────
 // Its own credential, BOT_ADMIN_SECRET — neither ADMIN_SECRET nor the
 // read-only DISCORD_BOT_SECRET. It unlocks only the account/promo/games
-// actions below: never /plugins/sign or the updater manifest, so a leaked bot
-// token can't ship code to launchers. The bot restricts the panel to an
+// actions below: never the updater manifest, so a leaked bot token can't
+// ship code to launchers. The bot restricts the panel to an
 // allowlist of Discord ids and passes the acting admin in x-bot-admin-actor.
 function isBotAdmin(req) {
   const expected = process.env.BOT_ADMIN_SECRET;
@@ -1926,8 +1905,8 @@ app.post('/api/admin/notifications', adminLimiter, (req, res) => {
 // Where the actual signed installer built by `tauri build` (with
 // TAURI_SIGNING_PRIVATE_KEY set — createUpdaterArtifacts: true in
 // tauri.conf.json produces it alongside a .sig) gets uploaded for
-// /updater below to point `url` at. Public/ungated like plugin-downloads —
-// the installer itself carries the update's actual auth via its signature.
+// /updater below to point `url` at. Public/ungated (nginx serves /releases/
+// directly) — the installer itself carries the update's actual auth via its signature.
 const releasesDir = path.join(__dirname, 'releases');
 app.use('/releases', express.static(releasesDir, staticOptions));
 
@@ -2058,58 +2037,6 @@ app.get('/api/steam-art/:appId', async (req, res) => {
   if (!url) return res.status(404).end();
   res.set('Cache-Control', 'public, max-age=86400');
   res.redirect(302, url);
-});
-
-app.get('/plugins/public-key', (_req, res) => {
-  if (!signingPublicKey) return res.status(500).json({ error: 'signing key not configured' });
-  res.json({ publicKey: Buffer.from(signingPublicKey).toString('base64') });
-});
-
-// Public listing for the marketing site (NovaWebsite) and the actual
-// installable .zip for its "Скачать" button. Both come from
-// Server/plugin-downloads/, written by `npm run package:plugins` in
-// NovaLauncher (index.json + <id>.zip per plugin, manifest.json/signature
-// already baked in) — prod only ever gets Server + plugin-downloads/
-// deployed, never a sibling NovaLauncher checkout, so this must NOT depend
-// on scanning a ../NovaLauncher/plugins dir on disk (that's dev-machine-only).
-const pluginDownloadsDir = path.join(__dirname, 'plugin-downloads');
-let pluginIndex = { mtimeMs: -1, data: [] };
-app.get('/plugins/list', async (_req, res) => {
-  const file = path.join(pluginDownloadsDir, 'index.json');
-  try {
-    const { mtimeMs } = await fs.promises.stat(file);
-    if (mtimeMs !== pluginIndex.mtimeMs) {
-      pluginIndex = { mtimeMs, data: JSON.parse(await fs.promises.readFile(file, 'utf8')) };
-    }
-    res.json(pluginIndex.data);
-  } catch {
-    res.json([]);
-  }
-});
-
-// Public and ungated, same as /plugins/list — the tier check happens client-side
-// in activate_plugin once the plugin is imported and opened in the launcher.
-app.use('/plugins/download', express.static(pluginDownloadsDir, staticOptions));
-
-// Loopback only: signing happens against a local `node server.js`
-// (sign-plugins.mjs). On the public server a leaked ADMIN_SECRET would
-// otherwise mint "trusted" plugins that launchers run elevated.
-const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-app.post('/plugins/sign', adminLimiter, (req, res) => {
-  if (!LOOPBACK.has(req.ip) || !isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
-  const m = req.body || {};
-  if (!m.id || !m.name || !m.version || !m.entry || !m.requiredTier || !m.contentHash)
-    return res.status(400).json({ error: 'incomplete manifest' });
-  const manifest = {
-    id: m.id, name: m.name, version: m.version, entry: m.entry,
-    requiredTier: m.requiredTier, permissions: m.permissions ?? [], contentHash: m.contentHash,
-  };
-  try {
-    const signature = signManifest(canonicalManifest(manifest));
-    res.json({ ...manifest, signature });
-  } catch (e) {
-    res.status(500).json({ error: String(e.message || e) });
-  }
 });
 
 // Bridge for NovaLauncher's own subscription UI: it deals in a lowercase

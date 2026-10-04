@@ -2,7 +2,6 @@ node_modules/
 dist/
 data/
 .env
-plugin-downloads/
 releases/
 storage/
 grim.db
