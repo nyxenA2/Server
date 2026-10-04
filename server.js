@@ -1766,6 +1766,11 @@ function fileGate(req, res, next) {
   const isLua      = p.startsWith('/lua/');
   const isManifest = p.startsWith('/manifests/');
   const isOnline   = p.startsWith('/online/');
+  // exclusive/ holds the MAX-only addon files. The only way to them is
+  // /Online/<appId>/… (rewritten below once the tier check has passed); naming
+  // the folder directly used to fall into the "any logged-in user" branch
+  // underneath, so a FREE account could download them. Never served as-is.
+  if (p === '/exclusive' || p.startsWith('/exclusive/')) return res.status(403).json({ error: 'Forbidden' });
   // Default-deny: anything that isn't an explicitly public file needs auth.
   // The old default was `next()` (open), so every new directory added under
   // STORAGE_DIR silently became world-readable.

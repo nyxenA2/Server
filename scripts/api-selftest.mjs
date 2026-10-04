@@ -1,0 +1,299 @@
+// End-to-end check of the HTTP API against a throwaway DB and storage dir in
+// the OS temp folder (never touches grim.db). It spawns server.js with test
+// secrets, so the real .env's SMTP/GGsel credentials are never used: codes the
+// server would e-mail are read from its DEBUG_CODES log lines instead.
+//   node scripts/api-selftest.mjs
+// Covers accounts, e-mail verification, keys, rentals, quotas, profile,
+// referrals and payouts, the Discord bot and bot-admin routes, admin routes,
+// the updater manifest and gated file downloads. Friends/rooms have their own
+// selftests.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const SERVER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const { exclusiveGames } = createRequire(import.meta.url)('../games.js');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-api-selftest-'));
+const STORAGE = path.join(tmp, 'storage');
+const PORT = 3993, B = `http://127.0.0.1:${PORT}`;
+const SECRETS = { ADMIN_SECRET: 'selftest-admin-secret', DISCORD_BOT_SECRET: 'selftest-discord-secret', BOT_ADMIN_SECRET: 'selftest-bot-admin-secret-0123456789abcdef' };
+const ADMIN = { 'x-admin-secret': SECRETS.ADMIN_SECRET };
+const DISCORD = { 'x-discord-bot-secret': SECRETS.DISCORD_BOT_SECRET };
+const BOT = { 'x-bot-admin-secret': SECRETS.BOT_ADMIN_SECRET, 'x-bot-admin-actor': 'selftest' };
+
+// The server writes these next to itself; keep what was there and restore it.
+const MANIFEST = path.join(SERVER_DIR, 'update-manifest.json');
+const manifestBefore = fs.existsSync(MANIFEST) ? fs.readFileSync(MANIFEST) : null;
+
+const srv = spawn(process.execPath, ['server.js'], {
+  cwd: SERVER_DIR,
+  env: {
+    ...process.env, ...SECRETS, PORT, HOST: '127.0.0.1', GRIM_DB_PATH: path.join(tmp, 'test.db'), STORAGE_DIR: STORAGE,
+    STORAGE_ACCEL_PREFIX: '', RELAY_PORT: '0', DEBUG_CODES: '1', ADMIN_IPS: '',
+    SMTP_USER: '', SMTP_PASS: '', SMTP_HOST: '', GGSEL_API_KEY: '', GGSEL_SELLER_ID: '', GGSEL_GOODS: '',
+  },
+});
+let log = '';
+srv.stdout.on('data', (d) => (log += d));
+srv.stderr.on('data', (d) => (log += d));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The server trusts one proxy hop, so a distinct X-Forwarded-For per section gives
+// each its own rate-limit bucket (the limits are per client IP and the sections
+// together would exceed them from a single address).
+let clientIp = '10.0.0.1', ipCounter = 1;
+async function call(method, p, { token, body, headers, raw } = {}) {
+  const r = await fetch(B + p, {
+    method,
+    headers: { 'x-forwarded-for': clientIp, ...(raw ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: 'Bearer ' + token } : {}), ...headers },
+    body: raw ?? (body ? JSON.stringify(body) : undefined),
+  });
+  const text = await r.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
+  return { status: r.status, body: json, text };
+}
+async function codeFrom(re) {
+  for (let i = 0; i < 40; i++) {
+    const m = [...log.matchAll(re)].pop();
+    if (m) return m;
+    await sleep(100);
+  }
+  throw new Error(`no ${re} in the server log`);
+}
+let n = 0;
+const ok = (name) => { n++; console.log(`  ok  ${name}`); };
+const section = (name) => { clientIp = `10.0.0.${++ipCounter}`; console.log(`\n${name}`); };
+
+const cleanup = async () => {
+  // The server holds the SQLite file open: wait for it to exit before deleting the folder.
+  const exited = new Promise((r) => srv.once('exit', r));
+  srv.kill();
+  await Promise.race([exited, sleep(5000)]);
+  if (manifestBefore) fs.writeFileSync(MANIFEST, manifestBefore); else fs.rmSync(MANIFEST, { force: true });
+  const backups = path.join(SERVER_DIR, 'backups');
+  if (fs.existsSync(backups)) for (const f of fs.readdirSync(backups)) if (f.startsWith('deleted-user-apitest-')) fs.rmSync(path.join(backups, f));
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+};
+
+try {
+  for (let i = 0; i < 60 && !log.includes('Сервер запущен'); i++) await sleep(100);
+  assert.ok(log.includes('Сервер запущен'), 'server did not start:\n' + log);
+
+  // ───────────────────────────────────────────────────────────────── accounts
+  section('accounts');
+  const reg = (email, password = 'pass12345', hwid, extra = {}) => call('POST', '/api/register', { body: { email, password, hwid, ...extra } });
+  assert.equal((await reg('bad/x', undefined, 'h0')).status, 400); ok('bad e-mail rejected');
+  assert.equal((await reg('apitest-s@selftest.local', 'short', 'h0')).status, 400); ok('short password rejected');
+  assert.equal((await reg('apitest-s@selftest.local', 'pass12345', undefined)).status, 400); ok('missing hwid rejected');
+  const A = (await reg('apitest-a@selftest.local', 'pass12345', 'hw-a')).body.token;
+  assert.ok(A); ok('register A');
+  assert.equal((await reg('apitest-a@selftest.local', 'pass12345', 'hw-a2')).status, 400); ok('duplicate e-mail rejected');
+  assert.equal((await call('POST', '/api/login', { body: { email: 'apitest-a@selftest.local', password: 'wrong-password', hwid: 'hw-a' } })).status, 400); ok('wrong password rejected');
+  assert.ok((await call('POST', '/api/login', { body: { email: 'APITEST-A@selftest.local', password: 'pass12345', hwid: 'hw-a' } })).body.token); ok('login (e-mail is case-insensitive)');
+  assert.ok((await call('POST', '/api/web-login', { body: { email: 'apitest-a@selftest.local', password: 'pass12345' } })).body.token); ok('web login');
+  assert.equal((await call('GET', '/api/user-status')).status, 401); ok('status needs a token');
+  let st = (await call('GET', '/api/user-status', { token: A })).body;
+  assert.equal(st.tier, 'FREE'); assert.equal(st.email_verified, false); ok('fresh account is FREE, unverified');
+  assert.equal((await call('POST', '/api/login', { raw: '{bad' })).status, 400); ok('malformed JSON is a 400');
+
+  section('e-mail verification and referrals');
+  assert.equal((await call('POST', '/api/create-referral', { token: A, body: { code: 'apitest' } })).status, 403); ok('referral code needs a verified e-mail');
+  assert.equal((await call('POST', '/api/send-verify-email', { token: A })).body.success, true);
+  const vcode = (await codeFrom(/\[VERIFY CODE\] apitest-a@selftest\.local → (\d{6})/g))[1];
+  assert.equal((await call('POST', '/api/verify-email', { token: A, body: { code: '000000' } })).status, 400); ok('wrong verification code');
+  assert.equal((await call('POST', '/api/verify-email', { token: A, body: { code: vcode } })).body.success, true); ok('verify A');
+  assert.equal((await call('POST', '/api/create-referral', { token: A, body: { code: 'ab' } })).status, 400); ok('referral code too short');
+  assert.equal((await call('POST', '/api/create-referral', { token: A, body: { code: 'apitest' } })).body.code, 'APITEST'); ok('create referral code');
+  assert.equal((await reg('apitest-b@selftest.local', 'pass12345', 'hw-b', { referral_code: 'NOPE' })).status, 400); ok('unknown referral code rejected');
+  const Bt = (await reg('apitest-b@selftest.local', 'pass12345', 'hw-b', { referral_code: 'apitest' })).body.token;
+  assert.ok(Bt); ok('register B with A\'s code');
+  await call('POST', '/api/send-verify-email', { token: Bt });
+  await call('POST', '/api/verify-email', { token: Bt, body: { code: (await codeFrom(/\[VERIFY CODE\] apitest-b@selftest\.local → (\d{6})/g))[1] } });
+  assert.equal((await call('GET', '/api/user-status', { token: A })).body.sapphires, 100); ok('referrer got 100 sapphires');
+  assert.equal((await call('GET', '/api/user-status', { token: Bt })).body.sapphires, 25); ok('new account got 25 sapphires');
+  const hist = (await call('GET', '/api/referral-history', { token: A })).body.items;
+  assert.equal(hist.length, 1); assert.ok(hist[0].verified); ok('referral history');
+  assert.equal((await call('POST', '/api/login', { body: { email: 'apitest-a@selftest.local', password: 'pass12345', hwid: 'someone-else' } })).status, 403); ok('verified account is bound to its hardware');
+  assert.equal((await reg('apitest-x@selftest.local', 'pass12345', 'hw-a')).status, 400); ok('a verified account keeps its hardware (an unverified one would not)');
+
+  section('password reset');
+  assert.equal((await call('POST', '/api/forgot-password', { body: { email: 'nobody@selftest.local' } })).body.success, true); ok('unknown e-mail answers the same');
+  await call('POST', '/api/forgot-password', { body: { email: 'apitest-b@selftest.local' } });
+  const rcode = (await codeFrom(/\[RESET CODE\] apitest-b@selftest\.local .*→ (\d{6})/g))[1];
+  assert.equal((await call('POST', '/api/reset-password', { body: { email: 'apitest-b@selftest.local', code: '111111', new_password: 'newpass12345' } })).status, 400); ok('wrong reset code');
+  assert.equal((await call('POST', '/api/reset-password', { body: { email: 'apitest-b@selftest.local', code: rcode, new_password: 'newpass12345' } })).body.success, true); ok('reset password');
+  assert.equal((await call('GET', '/api/user-status', { token: Bt })).status, 401); ok('reset revokes old tokens');
+  const B2 = (await call('POST', '/api/login', { body: { email: 'apitest-b@selftest.local', password: 'newpass12345', hwid: 'hw-b' } })).body.token;
+  assert.ok(B2); ok('login with the new password');
+
+  // ───────────────────────────────────────────────────────────────── keys and plans
+  section('keys');
+  assert.equal((await call('POST', '/api/admin/add-key', { body: { code: 'K1', type: 'plus_one' } })).status, 403); ok('admin routes need the secret');
+  assert.equal((await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'K1' } })).status, 400); ok('key without a type rejected');
+  assert.equal((await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'VIPKEY', type: 'tier_upgrade', tier: 'VIP', cycles: 10, source: 'admin' } })).body.success, true); ok('add tier key');
+  assert.equal((await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'SAP500', type: 'sapphires', cycles: 500, source: 'admin' } })).body.success, true);
+  assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'nope' } })).status, 400); ok('unknown key');
+  const act = await call('POST', '/api/activate-key', { token: A, body: { key_code: 'vipkey' } });
+  assert.equal(act.body.tier, 'VIP'); ok('activate tier key (case-insensitive)');
+  assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'VIPKEY' } })).status, 400); ok('key is single-use');
+  assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'SAP500' } })).body.sapphires, 600); ok('sapphire key adds sapphires');
+  assert.ok((await call('GET', '/api/admin/keys', { headers: ADMIN })).body.keys.some((k) => k.code === 'VIPKEY' && k.used)); ok('key list shows it used');
+
+  section('catalog and rentals');
+  const games = (await call('GET', '/api/games')).body;
+  assert.ok(Array.isArray(games) && games.length > 10 && games[0].id && games[0].depots); ok('/api/games');
+  assert.ok((await call('GET', '/api/games-showcase')).body.every((g) => Object.keys(g).sort().join() === 'category,id,name')); ok('showcase has no depots');
+  assert.ok(Array.isArray((await call('GET', '/api/mods')).body.mods)); ok('/api/mods');
+  const free = (await reg('apitest-c@selftest.local', 'pass12345', 'hw-c')).body.token;
+  const unique = (await call('GET', '/api/unique-games', { token: free })).body;
+  assert.equal(unique.canDownload, false); assert.equal(unique.userTier, 'FREE'); ok('FREE cannot download unique games');
+  const adult = (await call('GET', '/api/adult-games', { token: A })).body;
+  assert.equal(adult.canDownload, true); ok('VIP can download adult games');
+  const adultId = adult.games[0].id;
+  assert.equal((await call('POST', '/api/rent-game', { token: A, body: { section: 'nope', days: 14, game_id: adultId } })).status, 400); ok('rent: bad section');
+  assert.equal((await call('POST', '/api/rent-game', { token: A, body: { section: 'adult', days: 14, game_id: 'does-not-exist' } })).status, 400); ok('rent: game must be in the section');
+  const rent = await call('POST', '/api/rent-game', { token: A, body: { section: 'adult', days: 14, game_id: adultId } });
+  assert.equal(rent.body.sapphires, 521); ok('rent a game for 79 sapphires');
+  assert.ok((await call('GET', '/api/rentals', { token: A })).body.rentals.some((r) => r.game_id === adultId)); ok('rental is listed');
+  assert.equal((await call('POST', '/api/rent-game', { token: free, body: { section: 'adult', days: 14, game_id: adultId } })).status, 403); ok('rent needs a verified e-mail');
+
+  section('activation quota');
+  const gid = games[0].id, gname = games[0].name;
+  assert.equal((await call('POST', '/api/check-limit', { token: A })).body.remaining, 2); ok('VIP has 2 activations');
+  for (const k of [1, 2]) assert.equal((await call('POST', '/api/confirm-activation', { token: A, body: { game_id: gid, game_name: gname } })).body.success, true);
+  assert.equal((await call('POST', '/api/confirm-activation', { token: A, body: { game_id: gid, game_name: gname } })).status, 403); ok('third activation is refused');
+  assert.equal((await call('POST', '/api/check-limit', { token: A })).status, 403);
+  assert.equal((await call('GET', '/api/my-activations', { token: A })).body.items[0].game_id, gid); ok('activation history');
+  assert.ok((await call('GET', '/api/top-games')).body.some((g) => String(g.game_id) === String(gid))); ok('top games');
+  await call('POST', '/api/admin/reset-activations', { headers: ADMIN });
+  assert.equal((await call('POST', '/api/check-limit', { token: A })).body.allowed, true); ok('admin reset gives the quota back');
+
+  // ───────────────────────────────────────────────────────────────── profile
+  section('profile');
+  assert.equal((await call('POST', '/api/profile', { token: A, body: { nickname: 'Tester A', accent: '#112233', banner: 'gradient:1' } })).body.nickname, 'Tester A'); ok('set nickname/accent/banner');
+  assert.equal((await call('POST', '/api/profile', { token: B2, body: { nickname: 'tester a' } })).status, 409); ok('nickname is unique, case-insensitively');
+  assert.equal((await call('POST', '/api/profile', { token: B2, body: { nickname: 'x' } })).status, 400); ok('bad nickname');
+  assert.equal((await call('POST', '/api/profile', { token: B2, body: { accent: 'red' } })).status, 400); ok('bad accent');
+  assert.equal((await call('POST', '/api/profile', { token: B2, body: { avatar: 'data:image/png;base64,AAAA' } })).status, 400); ok('avatar must really be an image');
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  assert.equal((await call('POST', '/api/profile', { token: B2, body: { nickname: 'Tester B', avatar: png } })).body.avatar, png); ok('valid avatar accepted');
+  assert.equal((await call('GET', '/api/profile', { token: A })).body.accent, '#112233'); ok('read profile back');
+  const d1 = (await call('POST', '/api/claim-daily', { token: A })).body;
+  assert.ok(d1.awarded > 0 && !d1.alreadyClaimed); assert.equal((await call('POST', '/api/claim-daily', { token: A })).body.alreadyClaimed, true); ok('daily claim is once a day');
+  assert.equal((await call('POST', '/api/sync-library', { token: A, body: { game_ids: [gid, '999999999'] } })).body.synced, 1); ok('library sync drops unknown ids');
+
+  section('promoter payouts');
+  assert.equal((await call('GET', '/api/payout-settings', { token: A })).status, 403); ok('payout settings are promoter-only');
+  assert.equal((await call('POST', '/api/admin/set-promoter', { headers: ADMIN, body: { email: 'apitest-a@selftest.local', is_promoter: true } })).body.is_promoter, true);
+  assert.equal((await call('GET', '/api/payout-settings', { token: A })).body.settings, null); ok('no settings yet');
+  assert.equal((await call('POST', '/api/payout-settings', { token: A, body: { bank: 'tinkoff', account: '123', payout_day: 5 } })).status, 400); ok('bad account number');
+  const ps = await call('POST', '/api/payout-settings', { token: A, body: { bank: 'tinkoff', account: '+79991234567', payout_day: 5 } });
+  assert.equal(ps.body.settings.account_masked, '•••• 4567'); ok('settings saved, account masked');
+  assert.equal((await call('POST', '/api/payout-settings', { token: A, body: { bank: 'tinkoff', payout_day: 6 } })).status, 409); ok('payout day is locked for 90 days');
+  await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'PAID250', type: 'sapphires', cycles: 250 } });
+  assert.equal((await call('POST', '/api/activate-key', { token: B2, body: { key_code: 'PAID250' } })).status, 200);
+  const led = (await call('GET', '/api/referral-ledger', { token: A })).body;
+  assert.equal(led.items.length, 1); assert.equal(led.total_earned, 137); assert.match(led.items[0].email_masked, /\*\*\*/); ok('55% commission on a paid pack, e-mail masked');
+
+  // ───────────────────────────────────────────────────────────────── Discord bot
+  section('discord bot');
+  assert.equal((await call('GET', '/api/discord/lookup?email=apitest-a@selftest.local')).status, 403); ok('bot routes need the secret');
+  const look = (await call('GET', '/api/discord/lookup?email=apitest-a@selftest.local', { headers: DISCORD })).body;
+  assert.equal(look.tier, 'VIP'); ok('lookup');
+  assert.equal((await call('POST', '/api/discord/link-request', { headers: DISCORD, body: { discord_id: '123456', email: 'apitest-a@selftest.local' } })).body.success, true);
+  const lcode = (await codeFrom(/\[DISCORD LINK CODE\] 123456 -> apitest-a@selftest\.local -> (\d{6})/g))[1];
+  assert.equal((await call('POST', '/api/discord/link-confirm', { headers: DISCORD, body: { discord_id: '123456', code: '000000' } })).status, 400); ok('wrong link code');
+  assert.equal((await call('POST', '/api/discord/link-confirm', { headers: DISCORD, body: { discord_id: '123456', code: lcode } })).body.tier, 'VIP'); ok('link confirmed');
+  assert.equal((await call('GET', '/api/discord/whoami?discord_id=123456', { headers: DISCORD })).body.login_email, 'apitest-a@selftest.local'); ok('whoami');
+  assert.equal((await call('GET', '/api/user-status', { token: A })).body.discord.id, '123456'); ok('status shows the link');
+  assert.equal((await call('GET', '/api/discord/referrals?discord_id=123456', { headers: DISCORD })).body.is_promoter, true); ok('referrals view');
+  await call('POST', '/api/discord/unlink', { headers: DISCORD, body: { discord_id: '123456' } });
+  assert.equal((await call('GET', '/api/discord/whoami?discord_id=123456', { headers: DISCORD })).status, 404); ok('unlink');
+
+  section('bot admin panel');
+  assert.equal((await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local')).status, 403); ok('panel needs its own secret');
+  assert.equal((await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local', { headers: DISCORD })).status, 403); ok('the bot read-only secret is not enough');
+  const card = (await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local', { headers: BOT })).body;
+  assert.equal(card.rentals, 1); assert.ok(card.promoter_earned === 0 || card.promoter_earned > 0); ok('user card');
+  assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 10 } })).body.sapphires, 531 + 0 + d1.awarded); ok('grant sapphires');
+  assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 0 } })).status, 400);
+  assert.equal((await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-b@selftest.local', tier: 'PRO', days: 30 } })).body.tier, 'PRO'); ok('set tier');
+  assert.equal((await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-b@selftest.local', tier: 'GOLD', days: 30 } })).status, 400);
+  assert.equal((await call('POST', '/api/bot-admin/user/reset-limits', { headers: BOT, body: { email: 'apitest-b@selftest.local' } })).status, 200);
+  const promo = (await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 50 } })).body.key;
+  assert.match(promo.code, /^NOVA-[0-9A-F]{12}$/); assert.equal(promo.source, 'admin'); ok('promo code');
+  assert.equal((await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 0 } })).status, 400);
+  assert.ok((await call('GET', '/api/bot-admin/promoters', { headers: BOT })).body.promoters.some((p) => p.email === 'apitest-a@selftest.local')); ok('promoters list');
+  assert.equal((await call('GET', '/api/bot-admin/payouts?email=apitest-a@selftest.local', { headers: BOT })).body.payout_settings.account, '+79991234567'); ok('admin sees the full payout account');
+  assert.ok((await call('POST', '/api/bot-admin/games/reload', { headers: BOT })).body.counts.standard > 10); ok('reload games');
+  assert.equal((await call('POST', '/api/bot-admin/announce', { headers: BOT, body: { title: 'Hello from the selftest', body: 'x' } })).body.kind, 'post'); ok('announce');
+  assert.ok((await call('GET', '/api/notifications')).body.some((x) => x.title === 'Hello from the selftest')); ok('notification is listed');
+  const del = await call('POST', '/api/bot-admin/user/delete', { headers: BOT, body: { email: 'apitest-b@selftest.local' } });
+  assert.equal(del.body.success, true); assert.match(del.body.backup, /^deleted-user-apitest-b@selftest\.local-\d+\.json$/); ok('delete user writes a backup');
+  assert.equal((await call('GET', '/api/user-status', { token: B2 })).status, 401); ok('deleted user is out');
+
+  // ───────────────────────────────────────────────────────────────── admin, updater, licence
+  section('admin, updater, licence');
+  assert.equal((await call('POST', '/api/admin/revoke-user', { headers: ADMIN, body: { email: 'apitest-a@selftest.local' } })).body.success, true);
+  assert.equal((await call('GET', '/api/user-status', { token: A })).body.error, 'Token revoked'); ok('revoke-user kills old tokens');
+  assert.equal((await call('POST', '/license/validate', { body: { token: free } })).body.tier, 'free'); ok('licence validate');
+  assert.equal((await call('POST', '/license/validate', { body: { token: A } })).status, 400); ok('licence validate refuses a revoked token');
+  assert.equal((await call('GET', '/api/latest-version')).status, manifestBefore ? 200 : 404);
+  assert.equal((await call('POST', '/api/admin/update-manifest', { headers: ADMIN, body: { version: '9.0.0', url: 'http://x/y.exe' } })).status, 400); ok('update url must be https');
+  assert.equal((await call('POST', '/api/admin/update-manifest', { headers: ADMIN, body: { version: '9.0.0', url: 'https://x/y.exe', signature: 'sig', notes: 'n' } })).body.success, true);
+  assert.equal((await call('GET', '/api/latest-version')).body.version, '9.0.0'); ok('latest-version follows the manifest');
+  assert.equal((await call('GET', '/updater/windows-x86_64/x86_64/0.1.0')).body.version, '9.0.0');
+  assert.equal((await call('GET', '/updater/windows-x86_64/x86_64/9.0.0')).status, 204); ok('updater: newer offered, same is 204');
+  assert.ok((await call('GET', '/api/notifications')).body.some((x) => x.kind === 'update' && x.title === 'Nova Launcher v9.0.0')); ok('an update posts a notification');
+  assert.equal((await call('GET', '/api/steam-desc/999')).body.description, null); ok('steam-desc: unknown id, no network');
+  assert.equal((await call('GET', '/plugins/list')).status, 404); ok('plugin routes are gone');
+
+  // ───────────────────────────────────────────────────────────────── gated files
+  section('gated files');
+  const appId = String(games[0].id);
+  fs.mkdirSync(path.join(STORAGE, 'lua'), { recursive: true });
+  fs.writeFileSync(path.join(STORAGE, 'lua', `${appId}.lua`), 'addappid(1)');
+  fs.writeFileSync(path.join(STORAGE, 'secret.txt'), 'x');
+  assert.equal((await call('GET', `/storage/lua/${appId}.lua`)).status, 401); ok('no token, no file');
+  assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { 'x-hwid': 'hw-c' } })).text, 'addappid(1)'); ok('bearer + device serves the file');
+  assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { 'x-hwid': 'other' } })).status, 403); ok('wrong device refused');
+  assert.equal((await call('GET', `/storage/secret.txt`)).status, 401); ok('everything else under storage needs a login');
+  const dev = { 'x-hwid': 'hw-c' };
+  const escaped = await call('GET', `/storage/..%2f..%2fserver.js`, { token: free, headers: dev });
+  assert.ok(!escaped.text.includes('require('), 'a path left the storage root'); ok('traversal cannot leave the storage root');
+
+  // MAX-only addon files: reachable only as /storage/Online/<id>/… after the tier check,
+  // never by naming the exclusive/ folder directly.
+  const exclusiveId = String(exclusiveGames[0].id);
+  fs.mkdirSync(path.join(STORAGE, 'exclusive', exclusiveId), { recursive: true });
+  fs.writeFileSync(path.join(STORAGE, 'exclusive', exclusiveId, 'x.bin'), 'EXCL');
+  const viaOnline = `/storage/Online/${exclusiveId}/x.bin`, direct = `/storage/exclusive/${exclusiveId}/x.bin`;
+  const dotted = `/storage/lua/%2e%2e%2fexclusive%2f${exclusiveId}%2fx.bin`;
+  assert.equal((await call('GET', viaOnline, { token: free, headers: dev })).status, 403); ok('FREE cannot fetch exclusive files through /Online/');
+  assert.equal((await call('GET', direct, { token: free, headers: dev })).status, 403); ok('FREE cannot fetch exclusive/ directly');
+  assert.equal((await call('GET', dotted, { token: free, headers: dev })).status, 403); ok('nor through a ..-path into exclusive/');
+  await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-c@selftest.local', tier: 'MAX', days: 30 } });
+  assert.equal((await call('GET', viaOnline, { token: free, headers: dev })).text, 'EXCL'); ok('MAX gets them through /Online/');
+  assert.equal((await call('GET', direct, { token: free, headers: dev })).status, 403); ok('exclusive/ stays closed even for MAX (only /Online/ maps to it)');
+  const dt = (await call('POST', '/api/download-token', { token: free, body: { appId }, headers: { 'x-hwid': 'hw-c' } })).body.dt;
+  assert.ok(dt); ok('download token');
+  assert.equal((await call('GET', `/storage/lua/${appId}.lua?dt=${dt}`)).text, 'addappid(1)'); ok('token serves the file once');
+  assert.equal((await call('GET', `/storage/lua/${appId}.lua?dt=${dt}`)).status, 401); ok('token is single-use');
+  assert.equal((await call('POST', '/api/download-token', { token: free, body: { appId: 'abc' }, headers: { 'x-hwid': 'hw-c' } })).status, 400); ok('bad appId');
+  fs.mkdirSync(path.join(STORAGE, 'Online', appId, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(STORAGE, 'Online', appId, 'a.dll'), 'a'); fs.writeFileSync(path.join(STORAGE, 'Online', appId, 'sub', 'b.dll'), 'b');
+  assert.deepEqual((await call('GET', `/api/online-files/${appId}`, { token: free, headers: { 'x-hwid': 'hw-c' } })).body.files.sort(), ['a.dll', path.join('sub', 'b.dll')].sort()); ok('online file listing');
+
+  console.log(`\napi selftest: OK (${n} checks)`);
+} catch (e) {
+  console.error('\nFAILED:', e.message ?? e);
+  console.error('--- server log tail ---\n' + log.split('\n').slice(-25).join('\n'));
+  process.exitCode = 1;
+} finally {
+  await cleanup();
+}
