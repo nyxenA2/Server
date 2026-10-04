@@ -9,17 +9,16 @@
 //   node scripts/deploy.mjs --site           server + website (next build + upload)
 //   node scripts/deploy.mjs --no-server ...  skip the server (e.g. --no-server --site)
 //   node scripts/deploy.mjs --dry ...        build the tarballs, print the remote script, touch nothing
-// Uses the DPAPI-saved SSH passphrase (game-adder/lib/vpsSecret.mjs) to make a
-// temporary unencrypted key copy, deleted at the end. Every ssh/scp costs a
-// full handshake (~2-5 s), so the whole deploy is 3 connections at most.
+// SSH access comes from lib/vps.mjs (DPAPI-saved passphrase, temporary key
+// copy deleted at the end). Every ssh/scp costs a full handshake (~2-5 s), so
+// the whole deploy is 3 connections at most.
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadPassphrase } from './game-adder/lib/vpsSecret.mjs';
+import { HOST, openVps } from './lib/vps.mjs';
 
-const HOST = 'root@<VPS_IP>';
 const SERVER_DIR = '/root/nova-server';
 const BOT_DIR = '/root/nova-discord-bot';
 const SITE_DIR = '/var/www/grimunlocked.cc';
@@ -39,10 +38,9 @@ const ts = new Date().toISOString().replace(/\D/g, '').slice(0, 12);
 const tag = `nova-deploy-${ts}`;
 const remoteTmp = `/tmp/${tag}`;
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'nova-deploy-'));
-const key = path.join(tmp, 'k');
-const sshOpts = ['-i', key, '-o', 'BatchMode=yes'];
-const ssh = (cmd) => execFileSync('ssh', [...sshOpts, HOST, cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-const scp = (args) => execFileSync('scp', ['-q', ...sshOpts, ...args], { stdio: 'inherit' });
+let vps = null; // not opened for --dry: no key, no connection
+const ssh = (cmd) => vps.ssh(cmd);
+const scp = (args) => vps.scp(args);
 // tar to stdout with cwd set, so neither GNU tar (reads "C:" as a remote
 // host) nor Windows' bsdtar ever sees an absolute Windows path.
 const pack = (cwd, files, name) => {
@@ -52,10 +50,7 @@ const pack = (cwd, files, name) => {
 };
 
 try {
-  if (!dry) {
-    copyFileSync(path.join(os.homedir(), '.ssh', 'id_ed25519'), key);
-    execFileSync('ssh-keygen', ['-p', '-P', loadPassphrase(), '-N', '', '-f', key], { stdio: 'ignore' });
-  }
+  if (!dry) vps = openVps();
   const uploads = [];
   const steps = ['set -e', `mkdir -p ${remoteTmp} && mv /tmp/${tag}-*.tgz ${remoteTmp}/ && cd ${remoteTmp}`];
 
@@ -131,5 +126,6 @@ try {
     }
   }
 } finally {
+  vps?.close();
   rmSync(tmp, { recursive: true, force: true });
 }
