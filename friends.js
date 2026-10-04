@@ -377,5 +377,5 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     for (const s of db.expiredOpenCoopSessions()) closeSession(s, 'expired');
   }, 5 * 1000).unref();
 
-  return { send, statusOf, gameOf }; // reused by rooms.js
+  return { send, statusOf, gameOf, avatarUrl }; // reused by rooms.js
 };

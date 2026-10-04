@@ -114,7 +114,9 @@ const standardGames = [
   {"id":"2879570","name":"Barrage","category":"standard","online":false,"depots":[{"id":"2879571","manifest":"3915596837563735283"}]},
   {"id":"2883280","name":"Dog Brew","category":"standard","online":false,"depots":[{"id":"2883281","manifest":"6371877757666265566"}]},
   {"id":"2884190","name":"Fight School Simulator","category":"standard","online":false,"depots":[{"id":"2884191","manifest":"7743612985375703714"},{"id":"2884192","manifest":"6447706703040492159"}]},
-  {"id":"2879090","name":"NYO-NIN-JIMA -My New Life in Charge of a Tropical Island-","category":"standard","online":false,"depots":[{"id":"2879091","manifest":"3028311311489602636"}]}
+  {"id":"2879090","name":"NYO-NIN-JIMA -My New Life in Charge of a Tropical Island-","category":"standard","online":false,"depots":[{"id":"2879091","manifest":"3028311311489602636"}]},
+  {"id":"463210","name":"State of Anarchy","category":"standard","online":false,"depots":[{"id":"463211","manifest":"8446080601621760144"},{"id":"463212","manifest":"3856906258531541722"},{"id":"463213","manifest":"1130079935007940971"}]},
+  {"id":"463220","name":"Dungeon of Zolthan","category":"standard","online":false,"depots":[{"id":"463221","manifest":"5640754345351923070"},{"id":"463222","manifest":"7650088419181628875"}]}
 ];
 
 const uniqueGames = [
@@ -167,7 +169,11 @@ const uniqueGames = [
   {"id":"1411020","name":"Perennial Order","category":"unique","online":false,"depots":[{"id":"1411021","manifest":"6334674896736914501"}]},
   {"id":"1407450","name":"The World of Kungfu: Dragon and Eagle","category":"unique","online":false,"depots":[{"id":"1407451","manifest":"8849391909608443023"},{"id":"1407452","manifest":"8296180848148533287"}]},
   {"id":"1409830","name":"Sons of Valhalla","category":"unique","online":false,"depots":[{"id":"1409831","manifest":"6735772450023054852"},{"id":"1409833","manifest":"2716598350131176968"}]},
-  {"id":"1412960","name":"Metroplex Zero: Sci-Fi Card Battler","category":"unique","online":false,"depots":[{"id":"1412961","manifest":"9215462394495417011"}]}
+  {"id":"1412960","name":"Metroplex Zero: Sci-Fi Card Battler","category":"unique","online":false,"depots":[{"id":"1412961","manifest":"9215462394495417011"}]},
+  {"id":"690790","name":"DiRT Rally 2.0","category":"unique","online":false,"depots":[{"id":"690791","manifest":"8686885309488368555"},{"id":"690792","manifest":"4408182593951867177"},{"id":"690794","manifest":"140664630075338429"},{"id":"690795","manifest":"6152701538376316402"},{"id":"690796","manifest":"5177698062175283153"},{"id":"690797","manifest":"5191693106685464446"},{"id":"690798","manifest":"4668670909653897918"},{"id":"690799","manifest":"4438738795134699694"},{"id":"939883","manifest":"6775270195344734644"},{"id":"939884","manifest":"591077615613640105"},{"id":"939885","manifest":"9128435499164207835"},{"id":"939886","manifest":"6687593820984025421"},{"id":"939887","manifest":"7536545564649662169"},{"id":"939888","manifest":"3729427381119955317"},{"id":"939889","manifest":"2201105350167418927"},{"id":"977661","manifest":"3806616963286021545"},{"id":"977662","manifest":"2913589459752426828"},{"id":"977663","manifest":"7933427068550952239"},{"id":"977664","manifest":"4346122280047190183"},{"id":"977665","manifest":"5805022767122943285"},{"id":"977666","manifest":"7421727578757735809"},{"id":"977667","manifest":"8094159985011189473"},{"id":"977668","manifest":"208238115072787668"},{"id":"977669","manifest":"1305813921932269257"},{"id":"988663","manifest":"4680467482414372261"},{"id":"988664","manifest":"7280761127559040451"},{"id":"988665","manifest":"3137744002291191619"},{"id":"988666","manifest":"4666520335455950521"},{"id":"988667","manifest":"3632654337120754339"},{"id":"988668","manifest":"4060341024140888923"}]},
+  {"id":"462940","name":"Making History: The Second World War","category":"unique","online":false,"depots":[{"id":"462941","manifest":"1742538994752815969"}]},
+  {"id":"463170","name":"Jagged Alliance: Rage!","category":"unique","online":false,"depots":[{"id":"463171","manifest":"2287894431108742714"},{"id":"463172","manifest":"4094367361497812853"},{"id":"463175","manifest":"19899949904699491"}]},
+  {"id":"463530","name":"Empires of the Undergrowth","category":"unique","online":false,"depots":[{"id":"463531","manifest":"7787557233285996150"},{"id":"463532","manifest":"8740411461507035877"},{"id":"463533","manifest":"3792045331447871181"},{"id":"3402630","manifest":"364949301199105940"},{"id":"3402631","manifest":"7799287742573219158"},{"id":"3402420","manifest":"8879606912417303801"},{"id":"3402421","manifest":"1766900370664986161"}]}
 ];
 
 const adultGames = [
@@ -211,7 +217,9 @@ const adultGames = [
   {"id":"1571170","name":"Summer with Mia","category":"adult","online":false,"depots":[{"id":"1571171","manifest":"2704588652287340408"}]},
   {"id":"2564070","name":"Blood Crawler","category":"adult","online":false,"depots":[{"id":"2564071","manifest":"2829608890262622130"},{"id":"2564072","manifest":"1014446491702225487"},{"id":"2564073","manifest":"1590821415067804165"}]},
   {"id":"2217810","name":"Gachi: Space Orgasm","category":"adult","online":false,"depots":[{"id":"2217811","manifest":"9160793591071161016"}]},
-  {"id":"1526700","name":"My Step Sisters","category":"adult","online":false,"depots":[{"id":"1526701","manifest":"2962922900953251770"}]}
+  {"id":"1526700","name":"My Step Sisters","category":"adult","online":false,"depots":[{"id":"1526701","manifest":"2962922900953251770"}]},
+  {"id":"2421780","name":"Orgasm Simulator 2023","category":"adult","online":false,"depots":[{"id":"2421781","manifest":"5481505435996015373"}]},
+  {"id":"2964810","name":"Revenge of Black Bone","category":"adult","online":false,"depots":[{"id":"2964811","manifest":"5744163766839690524"}]}
 ];
 
 const exclusiveGames = [

@@ -77,6 +77,15 @@ try {
   assert.equal((await call('POST', '/api/rooms/signal', c, { to: 'Nicka', kind: 'ice', data: {} })).status, 409); // c not in a room
   assert.equal((await call('POST', '/api/rooms/signal', a, { to: 'Nickb', kind: 'ice', data: 'x'.repeat(9000) })).status, 413);
 
+  // host-only game network mode, pushed to members; avatars map present
+  assert.equal((await call('POST', '/api/rooms/mode', b, { mode: 'game' })).status, 403);
+  assert.equal((await call('POST', '/api/rooms/mode', a, { mode: 'yes' })).status, 400);
+  const m = await call('POST', '/api/rooms/mode', a, { mode: 'game' });
+  assert.equal(m.body.room.mode, 'game');
+  assert.ok('Nicka' in m.body.room.avatars);
+  await sleep(200);
+  assert.equal(evB.got.filter((e) => e.type === 'room').at(-1).room.mode, 'game');
+
   // ICE creds + bot feed
   const ice = (await call('GET', '/api/rooms/ice', a)).body;
   assert.equal(ice.iceServers.length, 2);
