@@ -2091,8 +2091,12 @@ app.get('/plugins/list', async (_req, res) => {
 // in activate_plugin once the plugin is imported and opened in the launcher.
 app.use('/plugins/download', express.static(pluginDownloadsDir, staticOptions));
 
+// Loopback only: signing happens against a local `node server.js`
+// (sign-plugins.mjs). On the public server a leaked ADMIN_SECRET would
+// otherwise mint "trusted" plugins that launchers run elevated.
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 app.post('/plugins/sign', adminLimiter, (req, res) => {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!LOOPBACK.has(req.ip) || !isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   const m = req.body || {};
   if (!m.id || !m.name || !m.version || !m.entry || !m.requiredTier || !m.contentHash)
     return res.status(400).json({ error: 'incomplete manifest' });
@@ -2144,9 +2148,12 @@ require('./rooms')(app, { requireAuth, isDiscordBot, db, friends, gameName: (id)
 // here instead of Express's default handler, which leaks a stack trace +
 // file paths to the client whenever NODE_ENV isn't 'production'.
 app.use((err, req, res, next) => {
-  console.error('[ERROR]', err);
   if (res.headersSent) return next(err);
-  res.status(500).json({ error: 'Internal server error' });
+  // Client mistakes (malformed JSON, body too large) keep their 4xx; the
+  // message stays generic either way, never the stack or a path.
+  const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) console.error('[ERROR]', err);
+  res.status(status).json({ error: status === 500 ? 'Internal server error' : 'Bad request' });
 });
 
 // An uncaught exception leaves the process in an undefined state (half-written
