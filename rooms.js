@@ -7,6 +7,9 @@
 // Identity outward is the nickname only; emails never leave the server.
 const crypto    = require('crypto');
 const rateLimit = require('express-rate-limit');
+const { WebSocketServer } = require('ws');
+const { userFromBearer } = require('./lib/auth');
+const { inUseElsewhere } = require('./lib/sessions');
 
 const MAX_ROOMS        = 500;
 const MAX_ROOM_PLAYERS = 16;
@@ -39,11 +42,12 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
   function leave(email) {
     const r = rooms.get(roomOf.get(email));
     roomOf.delete(email);
+    closeRelay(email);
     if (!r) return;
     r.members.delete(email);
     r.slots.delete(email);
     if (r.host === email) {
-      for (const m of r.members) roomOf.delete(m);
+      for (const m of r.members) { roomOf.delete(m); closeRelay(m); }
       for (const m of [...r.members, email]) send(m, { type: 'room_closed', roomId: r.id }); // incl. the host's own helper
       rooms.delete(r.id);
       return;
@@ -186,6 +190,59 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     for (const email of [...roomOf.keys()]) if (statusOf(email) === 'offline') leave(email);
   }, 15 * 1000).unref();
 
+  // ── Packet relay over WebSocket (wss://…/api/rooms/relay?room=<id>) ──────────
+  // The last resort of the virtual LAN, on the port nothing blocks (443): when
+  // two members have no WebRTC channel (direct and TURN both failed — some ISPs
+  // and antiviruses drop the TURN port 3478), their helpers send the raw packets
+  // here. Frame: 1 byte slot + IPv4 packet; the client puts the destination
+  // slot there, the server swaps in the sender's slot (the receiver checks the
+  // packet's source IP against it). An empty payload is a keepalive "I'm here".
+  // Only between members of one lobby, rate- and size-limited.
+  const RELAY_MAX_PKT = 1500;
+  const RELAY_MAX_PPS = 2000; // per connection; a game at 128 tick to 6 players is ~800
+  const relays = new Map(); // email -> ws
+  const wss = new WebSocketServer({ noServer: true, maxPayload: RELAY_MAX_PKT + 1, perMessageDeflate: false });
+  function closeRelay(email) {
+    const ws = relays.get(email);
+    if (!ws) return;
+    relays.delete(email);
+    ws.close(1000, 'left the lobby');
+  }
+  function attachRelay(server) {
+    server.on('upgrade', (req, socket, head) => {
+      const url = new URL(req.url, 'http://local');
+      if (url.pathname !== '/api/rooms/relay') return socket.destroy();
+      const auth = userFromBearer(req.headers.authorization);
+      const r = auth && rooms.get(url.searchParams.get('room') || '');
+      if (!auth || !r || !r.members.has(auth.user.email) || inUseElsewhere({ _jwt: auth.decoded }, auth.user.email)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return socket.destroy();
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        const email = auth.user.email;
+        relays.get(email)?.close(1000, 'replaced');
+        relays.set(email, ws);
+        let windowStart = 0, count = 0;
+        ws.on('message', (data, isBinary) => {
+          if (!isBinary || data.length < 1 || data.length > RELAY_MAX_PKT + 1) return;
+          const now = Date.now();
+          if (now - windowStart >= 1000) { windowStart = now; count = 0; }
+          if (++count > RELAY_MAX_PPS) return;
+          const room = rooms.get(roomOf.get(email));
+          if (!room) return ws.close(1000, 'no lobby');
+          const target = [...room.slots].find(([m, s]) => s === data[0] && m !== email)?.[0];
+          const tws = target && relays.get(target);
+          if (!tws || tws.readyState !== 1 || tws.bufferedAmount > 1 << 20) return;
+          const out = Buffer.from(data);
+          out[0] = room.slots.get(email);
+          tws.send(out, { binary: true });
+        });
+        ws.on('close', () => { if (relays.get(email) === ws) relays.delete(email); });
+        ws.on('error', () => {});
+      });
+    });
+  }
+
   // Rooms live in memory only: a restart closes them (deploy.mjs warns first).
-  return { count: () => rooms.size };
+  return { count: () => rooms.size, attachRelay };
 };

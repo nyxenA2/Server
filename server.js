@@ -112,6 +112,8 @@ process.on('uncaughtException', (err) => {
 });
 process.on('unhandledRejection', (err) => console.error('[ERROR] Unhandled:', err));
 
-app.listen(PORT, HOST, () => {
+const server = app.listen(PORT, HOST, () => {
   console.log(`[GRIM] Сервер запущен на ${HOST}:${PORT} | Пользователей: ${db.getAllUsers().length}`);
 });
+// Lobby packet relay (WebSocket upgrades on /api/rooms/relay), see rooms.js.
+rooms.attachRelay(server);
