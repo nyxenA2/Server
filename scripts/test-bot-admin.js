@@ -25,6 +25,8 @@ db.createUser({ email: 'victim@test.io', password: 'x', hwid: 'hw-1' });
 db.saveUser({ ...db.getUserByEmail('victim@test.io'), activations_this_cycle: 3, sapphires: 10, referral_code: 'VICTIM' });
 db.createUser({ email: 'friend@test.io', password: 'x', hwid: 'hw-2', referred_by: 'VICTIM' });
 db.upsertDiscordLink('111', 'victim@test.io');
+db.createUser({ email: 'moved@test.io', password: require('bcryptjs').hashSync('pw', 4), hwid: 'hw-old' });
+db.saveUser({ ...db.getUserByEmail('moved@test.io'), email_verified: 1 });
 
 const call = (p, body, secret = env.BOT_ADMIN_SECRET) => fetch(BASE + p, {
   method: body ? 'POST' : 'GET',
@@ -78,6 +80,18 @@ const call = (p, body, secret = env.BOT_ADMIN_SECRET) => fetch(BASE + p, {
     r = await call('/promo', { reward: 'tier_upgrade', tier: 'PRO', amount: 10, multi: true });
     assert.equal(r.data.key.type, 'multi_use');
     assert.equal(r.data.key.reward_type, 'tier_upgrade');
+
+    // Windows reinstall: a verified account is stuck until an admin unbinds it.
+    const login = (hwid) => fetch(`http://127.0.0.1:${env.PORT}/api/login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'moved@test.io', password: 'pw', hwid }),
+    }).then((x) => x.status);
+    assert.equal(await login('hw-new'), 403, 'verified account is bound to its hardware');
+    r = await call('/user/unbind-hwid', { email: 'moved@test.io' });
+    assert.equal(r.data.hwid_bound, false);
+    assert.equal(await login('hw-new'), 200, 'unbound account binds the new machine');
+    assert.equal((await call('/user?email=moved@test.io')).data.hwid_bound, true);
+    assert.equal(await login('hw-old'), 403, 'and the old machine is locked out again');
 
     r = await call('/user/delete', { email });
     assert.equal(r.status, 200);

@@ -79,8 +79,10 @@ router.post('/api/login', authLimiter, async (req, res) => {
   if (auth.error === 'locked') return res.status(429).json({ error: 'Too many failed attempts, try later' });
   if (auth.error === 'invalid') return res.status(400).json({ error: 'Wrong data' });
   if (auth.user.hwid !== hwid) {
-    // Unverified accounts aren't bound yet: follow the user to this machine.
-    const canRebind = auth.user.email_verified !== 1 && hwid && !String(hwid).startsWith('unbound:')
+    // Unverified accounts aren't bound yet, and an admin may have unbound the
+    // hardware (Windows reinstall changes MachineGuid): follow the user here.
+    const unbound = auth.user.email_verified !== 1 || String(auth.user.hwid).startsWith('unbound:');
+    const canRebind = unbound && hwid && !String(hwid).startsWith('unbound:')
       && freeHwidForClaim(hwid, auth.user.email);
     if (!canRebind) {
       if (email) noteLoginFail(email);

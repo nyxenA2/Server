@@ -32,6 +32,7 @@ function botAdminCard(user) {
   return {
     ...discordAccountPayload(user),
     referred_by:     user.referred_by ?? null,
+    hwid_bound:      !String(user.hwid).startsWith('unbound:'),
     discord_id:      db.getDiscordLinkByEmail(user.email)?.discord_id ?? null,
     rentals:         db.getActiveRentals(user.email).length,
     promoter_earned: user.is_promoter ? db.getReferralEarnings(user.email) : null,
@@ -53,6 +54,15 @@ router.post('/api/bot-admin/user/revoke', (req, res) => {
   const user = botAdminUser(req, res);
   if (!user) return;
   res.json(botAdminCard(db.saveUser({ ...user, token_version: (user.token_version ?? 0) + 1 })));
+});
+
+// Frees the account's hardware binding (new PC, Windows reinstall): the next
+// launcher login binds the new machine. Old tokens die through the hwid claim
+// check in tokenStillValid.
+router.post('/api/bot-admin/user/unbind-hwid', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  res.json(botAdminCard(db.rebindHwid(user.email, `unbound:${user.email}`)));
 });
 
 router.post('/api/bot-admin/user/sapphires', (req, res) => {

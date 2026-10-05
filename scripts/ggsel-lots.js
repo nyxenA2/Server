@@ -32,7 +32,7 @@ const sapDesc = (n) => ({
 
 const TIERS = {
   VIP: { cover: 'VIp.png', ru: 'VIP: раздел 18+, приоритет загрузок, 2 активации за 3 дня.', en: 'VIP: 18+ section, priority downloads, 2 activations per 3 days.' },
-  PRO: { cover: 'Pro.png', ru: 'PRO: всё из VIP, раздел «Уникальные», ранний доступ к плагинам, 3 активации за 3 дня.', en: 'PRO: everything in VIP, "Unique" section, early plugin access, 3 activations per 3 days.' },
+  PRO: { cover: 'Pro.png', ru: 'PRO: всё из VIP, раздел «Уникальные», 3 активации за 3 дня.', en: 'PRO: everything in VIP, "Unique" section, 3 activations per 3 days.' },
   MAX: { cover: 'Max.png', ru: 'MAX: всё из PRO, раздел «Эксклюзив», онлайн-дополнения, приоритетная поддержка, 5 активаций за 3 дня.', en: 'MAX: everything in PRO, "Exclusive" section, online add-ons, priority support, 5 activations per 3 days.' },
 };
 // [tier, days, GGsel offer id (null = create on next run, then paste the
