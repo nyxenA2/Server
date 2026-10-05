@@ -57,6 +57,7 @@ app.use(require('./routes/botAdmin'));
 app.use(require('./routes/games'));
 app.use(require('./routes/files'));
 app.use(require('./routes/updater'));
+app.use(require('./routes/support'));
 app.use(require('./routes/steam'));
 app.use(require('./routes/license'));
 startSteamPrefetch();
@@ -67,7 +68,22 @@ const friends = require('./friends')(app, { db, requireAuth });
 db.setOnStatusChange((email) => friends.send(email, { type: 'status' }));
 db.setOnNotification(() => friends.sendAll({ type: 'notification' }));
 // P2P rooms + WebRTC signaling + TURN credentials (rides friends' SSE stream).
-require('./rooms')(app, { requireAuth, isDiscordBot, db, friends, gameName: (id) => catalog.GAME_NAMES.get(String(id)) });
+const rooms = require('./rooms')(app, { requireAuth, isDiscordBot, db, friends, gameName: (id) => catalog.GAME_NAMES.get(String(id)) });
+
+// Deploy health check (scripts/deploy.mjs): the database answers, which build
+// runs (deploy-version.json, written by the deploy), and what a restart would
+// cut off — open lobbies live in memory only.
+let deployInfo = {};
+try { deployInfo = JSON.parse(require('fs').readFileSync(path.join(__dirname, 'deploy-version.json'), 'utf8')); } catch { /* not deployed by deploy.mjs */ }
+app.get('/api/health', (_req, res) => {
+  try {
+    db.ping();
+    res.json({ ok: true, ...deployInfo, rooms: rooms.count(), online: friends.onlineCount() });
+  } catch (e) {
+    console.error('[HEALTH]', e.message);
+    res.status(503).json({ ok: false });
+  }
+});
 
 // Catch-all: any route that throws/rejects without handling it itself lands
 // here instead of Express's default handler, which leaks a stack trace +

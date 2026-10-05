@@ -59,6 +59,11 @@ const call = (p, body, secret = env.BOT_ADMIN_SECRET) => fetch(BASE + p, {
 
     assert.equal((await call('/user/tier', { email, tier: 'GOD', days: 1 })).status, 400);
 
+    assert.equal((await call(`/user?email=${email}`)).data.beta, false);
+    assert.equal((await call('/user/beta', { email })).data.beta, true, 'no flag = toggle on');
+    assert.equal((await call('/user/beta', { email })).data.beta, false, 'and off again');
+    assert.equal((await call('/user/beta', { email, enabled: true })).data.beta, true);
+
     const refs = (discordId) => fetch(`http://127.0.0.1:${env.PORT}/api/discord/referrals?discord_id=${discordId}`, {
       headers: { 'x-discord-bot-secret': env.DISCORD_BOT_SECRET },
     }).then(async (x) => ({ status: x.status, data: await x.json() }));

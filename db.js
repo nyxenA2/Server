@@ -105,7 +105,9 @@ const stmtUpsertKey  = db.prepare(`
 function getUserByEmail(email)       { return userCache.get(email) ?? null; }
 function getEmailByHwid(hwid)        { const e = hwidIndex.get(hwid); return e ? getUserByEmail(e) : null; }
 function getUserByReferralCode(code) { for (const u of userCache.values()) if (u.referral_code === code) return u; return null; }
-function isReferralCodeTaken(code)   { return getUserByReferralCode(code) !== null; }
+// A deleted account's code stays taken while anyone still carries it in
+// referred_by — otherwise a new owner would inherit those referrals' commission.
+function isReferralCodeTaken(code)   { return getUserByReferralCode(code) !== null || countReferralUsers(code) > 0; }
 
 function getUserByAnyEmail(email) {
   const lower = String(email).trim().toLowerCase();
@@ -132,11 +134,8 @@ function saveUser(userObj) {
   // Read routes (/api/user-status, the gated catalog lists) save after
   // refreshUserStatus on every call — skip the write when nothing changed.
   if (userCache.has(merged.email) && Object.keys(merged).every((k) => merged[k] === existing[k])) return existing;
-  userCache.set(merged.email, merged);
-  if (onStatusChange && STATUS_FIELDS.some((k) => merged[k] !== existing[k])) {
-    try { onStatusChange(merged.email); } catch {}
-  }
-  hwidIndex.set(merged.hwid, merged.email);
+  // Database first: a failed write (SQLITE_BUSY while the bot or Game Adder
+  // holds the file, a UNIQUE clash) must leave the cache as it was.
   stmtUpsertUser.run({
     email:                  merged.email,
     password:               merged.password,
@@ -162,8 +161,27 @@ function saveUser(userObj) {
     last_login_ymd:         merged.last_login_ymd ?? null,
     is_promoter:            merged.is_promoter ?? 0,
   });
+  userCache.set(merged.email, merged);
+  hwidIndex.set(merged.hwid, merged.email);
+  if (onStatusChange && STATUS_FIELDS.some((k) => merged[k] !== existing[k])) {
+    try { onStatusChange(merged.email); } catch {}
+  }
   return merged;
 }
+
+// After a rolled-back transaction: saveUser inside it already updated the
+// cache, so put back what the database really holds.
+function reloadUser(email) {
+  const row = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  if (row) userCache.set(email, _rowToUser(row));
+}
+// A transaction that saves a user, with the cache rolled back along with it.
+const userTx = (fn) => {
+  const tx = db.transaction(fn);
+  return (userObj, ...rest) => {
+    try { return tx(userObj, ...rest); } catch (e) { reloadUser(userObj.email); throw e; }
+  };
+};
 
 // Moves an account to another hwid, dropping its old index entry (saveUser
 // only ever adds one). Used for accounts that haven't verified their email
@@ -171,8 +189,9 @@ function saveUser(userObj) {
 function rebindHwid(email, hwid) {
   const user = userCache.get(email);
   if (!user) return null;
-  hwidIndex.delete(user.hwid);
-  return saveUser({ ...user, hwid });
+  const saved = saveUser({ ...user, hwid });
+  if (user.hwid !== hwid) hwidIndex.delete(user.hwid);
+  return saved;
 }
 
 function createUser(data) {
@@ -256,9 +275,10 @@ const deleteUserTx = db.transaction((email) => {
     discord_links: db.prepare('SELECT * FROM discord_links WHERE email = ?').all(email),
   };
   if (!backup.user) return null;
-  for (const table of ['users', 'profiles', 'game_rentals', 'user_activations', 'discord_links', 'discord_link_codes', 'login_fails', 'code_fails']) {
+  for (const table of ['users', 'profiles', 'game_rentals', 'user_activations', 'discord_links', 'discord_link_codes', 'login_fails', 'beta_testers', 'hwid_resets', 'reports', 'account_ips', 'devices']) {
     db.prepare(`DELETE FROM ${table} WHERE email = ?`).run(email);
   }
+  db.prepare('DELETE FROM code_fails WHERE email IN (?, ?, ?)').run(email, `reset:${email}`, `verify:${email}`);
   return backup;
 });
 
@@ -424,21 +444,18 @@ function recordUserActivation(email, gameId, gameName) {
   `).run(email, String(gameId), String(gameName), Date.now());
 }
 
-// Mirrors the launcher's local library (oldest first) into user_activations:
-// games no longer in it are dropped, new ones are added after the existing
-// ones, already-known ones keep their original date.
+// Mirrors the launcher's local library into user_activations: games no longer
+// in it are dropped (reinstalling one spends a quota slot again). Never adds:
+// a row here means "already activated, re-download free" (routes/files.js),
+// so only a real first download may create one.
 const syncUserLibraryTx = db.transaction((email, games) => {
   const keep = new Set(games.map((g) => g.id));
   const existing = db.prepare('SELECT game_id FROM user_activations WHERE email = ?').all(email);
   const del = db.prepare('DELETE FROM user_activations WHERE email = ? AND game_id = ?');
   for (const r of existing) if (!keep.has(r.game_id)) del.run(email, r.game_id);
-  const ins = db.prepare(`
-    INSERT INTO user_activations (email, game_id, game_name, activated_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(email, game_id) DO UPDATE SET game_name = excluded.game_name
-  `);
-  const base = Date.now() - games.length;
-  games.forEach((g, i) => ins.run(email, g.id, g.name, base + i));
 });
+const stmtHasUserActivation = db.prepare('SELECT 1 FROM user_activations WHERE email = ? AND game_id = ?');
+function hasUserActivation(email, gameId) { return !!stmtHasUserActivation.get(email, String(gameId)); }
 function syncUserLibrary(email, games) { syncUserLibraryTx(email, games); }
 
 function getUserActivations(email, limit = 100) {
@@ -470,11 +487,13 @@ function getReferralEarnings(referrerEmail) {
 
 // `payout`, when present, logs the referrer's ruble cut in the same
 // transaction as the redemption — see the referral_payouts comment above.
-// Rubles are paid out by hand on the referrer's payout day, so nothing is
-// credited to the sapphire balance here.
-const activateKeyTx = db.transaction((userObj, keyObj, payout) => {
+// Rubles are paid out by hand on the referrer's payout day. `payout.bonus`
+// sapphires go to the referrer's balance (the flat bonus for a referred
+// account's first purchase).
+const activateKeyTxRaw = db.transaction((userObj, keyObj, payout) => {
   const savedUser = saveUser(userObj);
   saveKey(keyObj);
+  if (payout?.bonus) addSapphires(payout.referrer_email, payout.bonus);
   if (payout) {
     stmtInsertReferralPayout.run({
       referrer_email: payout.referrer_email,
@@ -488,6 +507,13 @@ const activateKeyTx = db.transaction((userObj, keyObj, payout) => {
   }
   return savedUser;
 });
+function activateKeyTx(userObj, keyObj, payout) {
+  try { return activateKeyTxRaw(userObj, keyObj, payout); } catch (e) {
+    reloadUser(userObj.email);
+    if (payout) reloadUser(payout.referrer_email);
+    throw e;
+  }
+}
 
 const stmtGetLoginFail   = db.prepare('SELECT count, until FROM login_fails WHERE email = ?');
 const stmtUpsertLoginFail = db.prepare(`
@@ -559,7 +585,7 @@ function getActiveRentals(email, now = Date.now()) { return stmtGetActiveRentals
 // Atomic sapphire-spend + rental upsert — mirrors activateKeyTx so a crash
 // mid-write can never charge sapphires without recording the rental (or the
 // reverse).
-const rentGameTx = db.transaction((userObj, gameId, gameName, section, expiresAt) => {
+const rentGameTx = userTx((userObj, gameId, gameName, section, expiresAt) => {
   const savedUser = saveUser(userObj);
   stmtUpsertRental.run({ email: userObj.email, game_id: gameId, game_name: gameName, section, expires_at: expiresAt });
   return savedUser;
@@ -613,6 +639,35 @@ const stmtGetHwidReset = db.prepare('SELECT at FROM hwid_resets WHERE email = ?'
 const stmtSetHwidReset = db.prepare(
   'INSERT INTO hwid_resets (email, at) VALUES (?, ?) ON CONFLICT(email) DO UPDATE SET at = excluded.at'
 );
+// Last IPs an account registered/logged in from — the admin bot flags a
+// referrer whose referred buyers share one with it (self-referral cashback).
+const stmtNoteIp = db.prepare(`
+  INSERT INTO account_ips (email, ip, last_at) VALUES (?, ?, ?)
+  ON CONFLICT(email, ip) DO UPDATE SET last_at = excluded.last_at
+`);
+const stmtSharedIps = db.prepare(`
+  SELECT DISTINCT a.ip FROM account_ips a JOIN account_ips b ON a.ip = b.ip WHERE a.email = ? AND b.email = ?
+`);
+function noteAccountIp(email, ip) { if (ip) stmtNoteIp.run(email, String(ip), Date.now()); }
+function sharedIps(x, y) { return stmtSharedIps.all(x, y).map((r) => r.ip); }
+
+// Launcher devices (see migrations.js 'devices').
+const stmtListDevices = db.prepare('SELECT id, name, created_at, last_seen FROM devices WHERE email = ? ORDER BY created_at');
+const stmtGetDevice = db.prepare('SELECT id FROM devices WHERE email = ? AND id = ?');
+const stmtAddDevice = db.prepare('INSERT INTO devices (email, id, name, created_at, last_seen) VALUES (?, ?, ?, ?, ?)');
+const stmtTouchDevice = db.prepare('UPDATE devices SET last_seen = ?, name = COALESCE(?, name) WHERE email = ? AND id = ?');
+const stmtRemoveDevice = db.prepare('DELETE FROM devices WHERE email = ? AND id = ?');
+const stmtClearDevices = db.prepare('DELETE FROM devices WHERE email = ?');
+function listDevices(email) { return stmtListDevices.all(email); }
+function hasDevice(email, id) { return !!stmtGetDevice.get(email, String(id)); }
+function addDevice(email, id, name) { const now = Date.now(); stmtAddDevice.run(email, id, name ?? null, now, now); }
+function touchDevice(email, id, name) { stmtTouchDevice.run(Date.now(), name ?? null, email, id); }
+function removeDevice(email, id) { return stmtRemoveDevice.run(email, String(id)).changes > 0; }
+function clearDevices(email) { stmtClearDevices.run(email); }
+
+const stmtHasPayoutFor = db.prepare('SELECT 1 FROM referral_payouts WHERE referred_email = ? LIMIT 1');
+function hasReferralPayoutFor(email) { return !!stmtHasPayoutFor.get(email); }
+
 function getHwidResetAt(email) { return stmtGetHwidReset.get(email)?.at ?? null; }
 function setHwidResetAt(email) { stmtSetHwidReset.run(email, Date.now()); }
 
@@ -748,17 +803,44 @@ const stmtUpsertPayoutSettings = db.prepare(`
 function getPayoutSettings(email) { return stmtGetPayoutSettings.get(email) ?? null; }
 function savePayoutSettings(email, s) { stmtUpsertPayoutSettings.run({ email, ...s, updated_at: Date.now() }); return getPayoutSettings(email); }
 
+const stmtAddReport = db.prepare('INSERT INTO reports (email, created_at, version, channel, note, payload) VALUES (?, ?, ?, ?, ?, ?)');
+const stmtListReports = db.prepare('SELECT id, email, created_at, version, channel, note FROM reports ORDER BY id DESC LIMIT ?');
+const stmtGetReport = db.prepare('SELECT * FROM reports WHERE id = ?');
+const stmtDeleteReport = db.prepare('DELETE FROM reports WHERE id = ?');
+const stmtPruneReports = db.prepare('DELETE FROM reports WHERE created_at < ?');
+function addReport(email, { version, channel, note, payload }) {
+  return Number(stmtAddReport.run(email, Date.now(), version, channel, note, payload).lastInsertRowid);
+}
+function listReports(limit = 50) { return stmtListReports.all(Math.min(Math.max(Number(limit) || 50, 1), 200)); }
+function getReport(id) { return stmtGetReport.get(Number(id)) ?? null; }
+function deleteReport(id) { return stmtDeleteReport.run(Number(id)).changes > 0; }
+function pruneReports(olderThanMs) { stmtPruneReports.run(Date.now() - olderThanMs); }
+
+const stmtIsBeta = db.prepare('SELECT 1 FROM beta_testers WHERE email = ?');
+const stmtAddBeta = db.prepare('INSERT OR IGNORE INTO beta_testers (email, added_at) VALUES (?, ?)');
+const stmtDelBeta = db.prepare('DELETE FROM beta_testers WHERE email = ?');
+const stmtListBeta = db.prepare('SELECT email, added_at FROM beta_testers ORDER BY added_at');
+function isBetaTester(email) { return !!stmtIsBeta.get(email); }
+function setBetaTester(email, on) { if (on) stmtAddBeta.run(email, Date.now()); else stmtDelBeta.run(email); }
+function listBetaTesters() { return stmtListBeta.all(); }
+
+// Health check: the database file answers a query.
+const stmtPing = db.prepare('SELECT COUNT(*) AS n FROM users');
+function ping() { return stmtPing.get().n; }
+
 // The game catalog (tables games + game_depots), every game in catalog order.
 const getGameCatalog = () => require('./lib/gamesStore').listAll(db);
 
 module.exports = {
-  init, getGameCatalog,
+  init, ping, getGameCatalog,
   addNotification, listNotifications, setOnNotification,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, rebindHwid, getUserByReferralCode, isReferralCodeTaken,
   saveUser, setOnStatusChange, createUser, deleteUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
   getKey, saveKey, getAllKeys, activateKeyTx,
   getReferralPayouts, getReferralEarnings,
-  recordGameActivation, recordUserActivation, getUserActivations, syncUserLibrary, getTopGames,
+  recordGameActivation, recordUserActivation, hasUserActivation, getUserActivations, syncUserLibrary, getTopGames,
+  noteAccountIp, sharedIps,
+  listDevices, hasDevice, addDevice, touchDevice, removeDevice, clearDevices, hasReferralPayoutFor,
   loginLocked, noteLoginFail, clearLoginFail, pruneLoginFails,
   noteCodeFail, clearCodeFail,
   isDownloadTokenUsed, markDownloadTokenUsed, pruneExpiredDownloadTokens,
@@ -772,5 +854,7 @@ module.exports = {
   isBlocked, blockUser, unblockUser, listBlocked, getEmailByNickname,
   stampNewUser, getUserMeta, getEmailByPublicId,
   getPayoutSettings, savePayoutSettings,
+  addReport, listReports, getReport, deleteReport, pruneReports,
+  isBetaTester, setBetaTester, listBetaTesters,
   createCoopSession, getCoopSession, setCoopState, openCoopSessionsFor, activeCoopSessions, expiredOpenCoopSessions, pruneCoopSessions,
 };

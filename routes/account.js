@@ -3,9 +3,9 @@
 const express = require('express');
 const db = require('../db');
 const { CYCLE_TIME, TIER_LIMITS } = require('../lib/config');
-const { requireAuth, freshUser, refreshUserStatus } = require('../lib/auth');
+const { requireAuth, freshUser, refreshUserStatus, MAX_DEVICES, devicesView, deviceSwapAvailableAt } = require('../lib/auth');
 const { profileLimiter } = require('../lib/limiters');
-const { catalog } = require('../lib/catalog');
+const { catalog, hasRental } = require('../lib/catalog');
 
 const router = express.Router();
 
@@ -129,6 +129,11 @@ router.post('/api/check-limit', (req, res) => {
   if (!user) return;
   user = refreshUserStatus({ ...user });
   db.saveUser(user);
+  // Already activated (or rented) games re-download for free — see
+  // chargeActivation in routes/files.js, which is what actually spends a slot.
+  const gameId = req.body?.game_id != null ? String(req.body.game_id) : null;
+  if (gameId && (db.hasUserActivation(user.email, gameId) || hasRental(user, gameId)))
+    return res.json({ allowed: true, remaining: null });
 
   const baseLimit  = TIER_LIMITS[user.tier] ?? 1;
   const totalLimit = baseLimit + (user.extra_activations || 0);
@@ -139,32 +144,20 @@ router.post('/api/check-limit', (req, res) => {
   res.status(403).json({ allowed: false, error: 'Limit reached', reset_in: timeLeft });
 });
 
+// Launchers call this after an install. The slot is now spent (and the game
+// recorded under its catalog name) by the .lua download itself —
+// chargeActivation in routes/files.js — so this only answers success. It used
+// to count here too, trusting a client that could simply not call it, and
+// stored whatever game_name the client sent into the public top-games list.
 router.post('/api/confirm-activation', (req, res) => {
-  let user = requireAuth(req, res);
-  if (!user) return;
-  user = refreshUserStatus({ ...user });
-
-  const baseLimit  = TIER_LIMITS[user.tier] ?? 1;
-  const totalLimit = baseLimit + (user.extra_activations || 0);
-  if (user.activations_this_cycle >= totalLimit) {
-    db.saveUser(user);
-    const timeLeft = CYCLE_TIME - (Date.now() - user.last_cycle_start);
-    return res.status(403).json({ error: 'Limit reached', reset_in: timeLeft });
-  }
-  user.activations_this_cycle += 1;
-  db.saveUser(user);
-  const { game_id, game_name } = req.body;
-  if (game_id && game_name) {
-    try { db.recordGameActivation(game_id, game_name); } catch {}
-    try { db.recordUserActivation(user.email, game_id, game_name); } catch {}
-  }
+  if (!requireAuth(req, res)) return;
   res.json({ success: true });
 });
 
-// Launcher → server mirror of the local library (nova_installed_games), so
-// the website profile shows the same games the launcher does — including
-// ones activated before per-account history existed. Launcher token only;
-// names come from the catalog, never from the client, and unknown ids drop.
+// Launcher → server mirror of the local library (nova_installed_games): games
+// the launcher no longer has drop off the account's history (a reinstall then
+// spends a slot again). It can't add games — a history row means "activated,
+// re-download free". Launcher token only; unknown ids drop.
 router.post('/api/sync-library', profileLimiter, (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
@@ -205,7 +198,34 @@ router.get('/api/top-games', (req, res) => {
   }
 });
 
-// "Сменил ПК" on the website profile: frees the hardware binding, once per 30
+// Launcher devices of this account (lib/auth.js "Launcher devices"). The
+// website shows them with a "remove" button; removing signs that PC out and
+// frees its slot, and counts as the device swap (once per DEVICE_SWAP_MS).
+router.get('/api/devices', (req, res) => {
+  const user = requireAuth(req, res, { allowWeb: true });
+  if (!user) return;
+  const at = deviceSwapAvailableAt(user.email);
+  res.json({
+    max: MAX_DEVICES,
+    devices: devicesView(user.email, req._jwt.did),
+    swap_available_at: at > Date.now() ? new Date(at).toISOString() : null,
+  });
+});
+
+router.post('/api/devices/remove', profileLimiter, (req, res) => {
+  const user = requireAuth(req, res, { allowWeb: true });
+  if (!user) return;
+  const id = String(req.body?.id ?? '');
+  if (!db.listDevices(user.email).some((d) => d.id === id)) return res.status(404).json({ error: 'Device not found' });
+  const at = deviceSwapAvailableAt(user.email);
+  if (at > Date.now()) return res.status(429).json({ error: 'Too soon', next_at: new Date(at).toISOString() });
+  db.removeDevice(user.email, id);
+  db.setHwidResetAt(user.email);
+  console.log(`[ACCOUNT] ${user.email} removed device ${id.slice(0, 8)}`);
+  res.json({ success: true });
+});
+
+// "Сменил ПК" on the website profile (pre-device launchers): frees the hardware binding, once per 30
 // days; the next launcher login (password) binds the new machine. Admins can
 // always do it from the Discord panel.
 const HWID_SELF_RESET_MS = 30 * 24 * 60 * 60 * 1000;

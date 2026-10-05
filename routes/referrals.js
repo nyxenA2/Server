@@ -48,14 +48,17 @@ router.get('/api/referral-ledger', (req, res) => {
   res.json({ items, paid, total_earned, total_paid, balance: total_earned - total_paid });
 });
 
-// "История приглашений": who this account referred and whether that account
-// verified yet (the point the flat sapphire bonus paid out).
+// "История приглашений": who this account referred, whether that account
+// verified its email and whether it bought anything yet (the point the flat
+// sapphire bonus pays out).
 router.get('/api/referral-history', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   const items = db.getReferredUsers(user.referral_code).map((u) => ({
     email_masked: maskEmail(u.email),
     verified: u.email_verified,
+    // The referrer's sapphire bonus is paid on this account's first purchase.
+    bought: db.hasReferralPayoutFor(u.email),
   }));
   res.json({ items });
 });

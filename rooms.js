@@ -16,7 +16,7 @@ const MODES            = new Set(['off', 'net', 'game']);
 const TURN_TTL_S       = 3600;
 
 module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, friends, gameName }) {
-  const { send, statusOf, avatarUrl } = friends;
+  const { send, statusOf, avatarUrl, friendByHandle } = friends;
   const rooms = new Map(); // id -> { id, appId, name, host, max, members:Set<email>, slots:Map<email,1..16>, mode: 'off'|'net'|'game', createdAt }
   const roomOf = new Map(); // email -> roomId
 
@@ -102,6 +102,25 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ room: view(r) });
   });
 
+  // A member asks a friend into the room from the launcher's friends list. The
+  // friend gets a `room_invite` event (a toast with a Join button); joining is the
+  // normal /join, so a room that has closed or filled up since just answers 404/409.
+  app.post('/api/rooms/invite', roomLimiter, (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const r = rooms.get(roomOf.get(user.email));
+    if (!r) return res.status(409).json({ error: 'Ты не в лобби' });
+    const guest = friendByHandle(req.body?.nickname, user.email);
+    if (!guest) return res.status(404).json({ error: 'Друг не найден' });
+    if (r.members.has(guest)) return res.status(409).json({ error: 'Уже в лобби' });
+    if (r.members.size >= r.max) return res.status(409).json({ error: 'Лобби заполнено' });
+    const st = statusOf(guest);
+    if (st === 'offline') return res.status(409).json({ error: 'Друг не в сети' });
+    if (st === 'dnd') return res.status(409).json({ error: 'Друг не принимает приглашения' });
+    send(guest, { type: 'room_invite', from: nickOf(user.email), roomId: r.id, game: gameName(r.appId) });
+    res.json({ success: true });
+  });
+
   // Host switches the game network mode for the whole room; members get the new room view.
   app.post('/api/rooms/mode', roomLimiter, (req, res) => {
     const user = requireAuth(req, res);
@@ -164,4 +183,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
   setInterval(() => {
     for (const email of [...roomOf.keys()]) if (statusOf(email) === 'offline') leave(email);
   }, 15 * 1000).unref();
+
+  // Rooms live in memory only: a restart closes them (deploy.mjs warns first).
+  return { count: () => rooms.size };
 };

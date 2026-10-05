@@ -9,6 +9,7 @@
 const crypto    = require('crypto');
 const dgram     = require('dgram');
 const rateLimit = require('express-rate-limit');
+const sessions  = require('./lib/sessions');
 
 const MAX_FRIENDS        = 100;
 const MAX_INCOMING       = 20;
@@ -57,11 +58,34 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   app.get('/api/events', (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
+    // ?passive=1 (the nova-net helper): rides along with the launcher's own
+    // stream, never takes the account over, and is refused while another PC
+    // holds it — the helper reconnects every second and would bounce it.
+    const passive = req.query.passive === '1';
+    if (passive && sessions.inUseElsewhere(req, user.email))
+      return res.status(409).json({ error: 'Account in use on another device' });
     res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
     res.write(': connected\n\n');
     let set = streams.get(user.email);
     if (!set) streams.set(user.email, (set = new Set()));
+    // One active launcher per account (lib/sessions.js): a stream from another
+    // device takes over — the old device is told and its streams end (its
+    // launcher stops reconnecting until the player chooses "play here").
+    const did = req._jwt?.did ?? null;
+    res._did = did;
+    if (did && !passive) {
+      db.touchDevice(user.email, did);
+      if (sessions.active.get(user.email) !== did) {
+        for (const old of [...set]) {
+          if (!old._did || old._did === did) continue;
+          old.write(`data: ${JSON.stringify({ type: 'session_replaced' })}\n\n`);
+          old.end();
+          set.delete(old);
+        }
+      }
+      sessions.active.set(user.email, did);
+    }
     // A launcher that reconnects in a loop without closing would otherwise
     // pile up sockets; keep the newest few.
     if (set.size >= 3) { const oldest = set.values().next().value; set.delete(oldest); oldest.end(); }
@@ -70,6 +94,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     req.on('close', () => {
       clearInterval(ping);
       set.delete(res);
+      if (did && sessions.active.get(user.email) === did && ![...set].some((r) => r._did === did)) sessions.active.delete(user.email);
       if (set.size === 0 && streams.get(user.email) === set) streams.delete(user.email);
     });
   });
@@ -381,5 +406,17 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     for (const s of db.expiredOpenCoopSessions()) closeSession(s, 'expired');
   }, 5 * 1000).unref();
 
-  return { send, sendAll, statusOf, gameOf, avatarUrl }; // reused by rooms.js and server.js
+  // For rooms.js: a nickname or "#id" to an account, only if the two are friends.
+  const friendByHandle = (handle, me) => {
+    const h = typeof handle === 'string' ? handle.trim() : '';
+    if (!h || h.length > 40) return null;
+    const id = h.match(/^#?(\d{1,10})$/)?.[1];
+    const email = (!h.startsWith('#') && db.getEmailByNickname(h)?.email) || (id && db.getEmailByPublicId(id)) || null;
+    return email && email !== me && db.getFriendship(me, email)?.status === 'accepted' ? email : null;
+  };
+
+  // Accounts with a live event stream right now (deploy pre-check, /api/health).
+  const onlineCount = () => streams.size;
+
+  return { send, sendAll, statusOf, gameOf, avatarUrl, friendByHandle, onlineCount }; // reused by rooms.js and server.js
 };

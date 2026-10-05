@@ -6,6 +6,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { DOWNLOAD_TOKEN_KEY, storagePath } = require('../lib/config');
 const { requireAuth, deviceMatches, freshUser } = require('../lib/auth');
+const { inUseElsewhere } = require('../lib/sessions');
 const { downloadTokenLimiter } = require('../lib/limiters');
 const { catalog, userCanDownloadApp, withDescs } = require('../lib/catalog');
 
@@ -82,6 +83,8 @@ router.post('/api/download-token', downloadTokenLimiter, (req, res) => {
   if (!user) return;
   if (!deviceMatches(req))
     return res.status(403).json({ error: 'Device mismatch' });
+  if (inUseElsewhere(req, user.email))
+    return res.status(409).json({ error: 'Account in use on another device' });
 
   const { appId } = req.body;
   if (!appId || !/^\d+$/.test(String(appId)))

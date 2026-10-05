@@ -34,6 +34,7 @@ router.post('/api/discord/link-request', discordBotLimiter, async (req, res) => 
   if (!user) return res.status(404).json({ error: 'Not found' });
   const code = generate6();
   db.upsertLinkCode(discordId, user.email, code, Date.now() + DISCORD_LINK_CODE_MS);
+  db.clearCodeFail(`discord:${discordId}`);
   const targetEmail = user.contact_email || user.email;
   try {
     await sendMail(
@@ -56,7 +57,13 @@ router.post('/api/discord/link-confirm', discordBotLimiter, (req, res) => {
   const pending = db.getLinkCode(discordId);
   if (!pending) return res.status(400).json({ error: 'No link requested' });
   if (Date.now() > pending.expires_at) return res.status(400).json({ error: 'Code expired' });
-  if (!safeEqual(pending.code, code)) return res.status(400).json({ error: 'Invalid code' });
+  // 5 wrong tries burn the code: without a cap a 6-digit code could be walked
+  // within its 15 minutes, linking someone else's account to your Discord.
+  if (!safeEqual(pending.code, code)) {
+    if (db.noteCodeFail(`discord:${discordId}`) >= 5) db.deleteLinkCode(discordId);
+    return res.status(400).json({ error: 'Invalid code' });
+  }
+  db.clearCodeFail(`discord:${discordId}`);
   db.deleteLinkCode(discordId);
   db.upsertDiscordLink(discordId, pending.email);
   const user = db.getUserByAnyEmail(pending.email);
@@ -88,6 +95,7 @@ router.get('/api/discord/referrals', discordBotLimiter, (req, res) => {
     referred: db.getReferredUsers(user.referral_code).map((u) => ({
       email_masked: maskEmail(u.email),
       verified: u.email_verified,
+      bought: db.hasReferralPayoutFor(u.email),
     })),
     total_earned: db.getReferralEarnings(user.email),
     total_paid: db.getReferralPaid(user.email),

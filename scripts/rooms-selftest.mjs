@@ -3,6 +3,7 @@
 //   node scripts/rooms-selftest.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,9 +12,10 @@ import { fileURLToPath } from 'node:url';
 const SERVER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DBP = path.join(os.tmpdir(), `nova-rooms-selftest-${process.pid}.db`);
 const PORT = 3998, B = `http://127.0.0.1:${PORT}`;
+fs.mkdirSync(os.tmpdir() + '/nova-manifest-' + process.pid, { recursive: true });
 const srv = spawn(process.execPath, ['server.js'], {
   cwd: SERVER_DIR,
-  env: { ...process.env, PORT, HOST: '127.0.0.1', GRIM_DB_PATH: DBP, RELAY_PORT: 0, TURN_SECRET: 'testsecret', DISCORD_BOT_SECRET: 'botsecret' },
+  env: { ...process.env, PORT, HOST: '127.0.0.1', GRIM_DB_PATH: DBP, MANIFEST_DIR: os.tmpdir() + '/nova-manifest-' + process.pid, ADMIN_SECRET: 'adminsecret', ADMIN_IPS: '', RELAY_PORT: 0, TURN_SECRET: 'testsecret', DISCORD_BOT_SECRET: 'botsecret' },
 });
 let log = '';
 srv.stdout.on('data', (d) => (log += d));
@@ -100,6 +102,53 @@ try {
   assert.equal((await call('GET', '/api/rooms', b)).body.rooms.length, 0);
   await call('POST', '/api/presence', a, { state: 'in-game', game: 'Terraria' });
   assert.equal((await call('GET', '/api/friends', a)).body.me.status, 'in-game');
+
+  // invite a friend from the friends list: friends only, online only, event with room + game
+  const room2 = (await call('POST', '/api/rooms', a, { appId: '105600', max: 4 })).body.room;
+  assert.equal((await call('POST', '/api/rooms/invite', a, { nickname: 'Nickb' })).status, 404); // not friends yet
+  assert.equal((await call('POST', '/api/friends/request', a, { nickname: 'Nickb' })).status, 200);
+  assert.equal((await call('POST', '/api/friends/respond', b, { nickname: 'Nicka', accept: true })).status, 200);
+  assert.equal((await call('POST', '/api/rooms/invite', a, { nickname: 'Nickc' })).status, 404); // c is no friend
+  assert.equal((await call('POST', '/api/rooms/invite', c, { nickname: 'Nicka' })).status, 409); // c is in no room
+  assert.equal((await call('POST', '/api/rooms/invite', a, { nickname: 'Nickb' })).status, 200);
+  await sleep(200);
+  const inv = evB.got.filter((e) => e.type === 'room_invite').at(-1);
+  assert.equal(inv.roomId, room2.id);
+  assert.equal(inv.from, 'Nicka');
+  assert.ok(inv.game);
+  assert.equal((await call('POST', `/api/rooms/${inv.roomId}/join`, b)).body.room.players, 2);
+  assert.equal((await call('POST', '/api/rooms/invite', a, { nickname: 'Nickb' })).status, 409); // already inside
+
+  // error reports: any account sends, only the admin reads
+  const rep = await call('POST', '/api/reports', b, { note: 'не запускается', version: '0.1.42', clientLog: 'boom', diagnostics: { net: 'ok' } });
+  assert.equal(rep.status, 200, JSON.stringify(rep.body));
+  assert.equal((await call('POST', '/api/reports', null, { note: 'x' })).status, 401);
+  assert.equal((await call('GET', '/api/admin/reports')).status, 403);
+  const adm = { 'x-admin-secret': 'adminsecret' };
+  const list = (await call('GET', '/api/admin/reports', null, null, adm)).body;
+  assert.equal(list[0].id, rep.body.id);
+  assert.equal(list[0].nickname, 'Nickb');
+  assert.equal(list[0].channel, 'stable');
+  const full = (await call('GET', `/api/admin/reports/${rep.body.id}`, null, null, adm)).body;
+  assert.equal(JSON.parse(full.payload.diagnostics).net, 'ok');
+
+  // beta channel: only testers (via ticket) see the beta build; promote gives it to everyone
+  const upd = (v, headers = {}) => fetch(`${B}/updater/windows-x86_64/x86_64/${v}`, { headers });
+  const manifest = (version, channel) => ({ version, url: 'https://example.com/x.exe', signature: 'sig', notes: 'n', channel });
+  assert.equal((await call('POST', '/api/admin/update-manifest', null, manifest('0.2.0'), adm)).status, 200);
+  assert.equal((await call('POST', '/api/admin/update-manifest', null, manifest('0.3.0', 'beta'), adm)).status, 200);
+  assert.equal((await call('GET', '/api/beta/ticket', b)).body.ticket, null); // not a tester yet
+  assert.equal((await call('POST', '/api/admin/beta', null, { nickname: 'Nickb' }, adm)).body.beta, true);
+  const ticket = (await call('GET', '/api/beta/ticket', b)).body.ticket;
+  assert.ok(ticket);
+  assert.equal((await (await upd('0.1.0')).json()).version, '0.2.0'); // everyone else: stable
+  assert.equal((await (await upd('0.1.0', { 'x-beta-ticket': 'forged' })).json()).version, '0.2.0');
+  assert.equal((await (await upd('0.1.0', { 'x-beta-ticket': ticket })).json()).version, '0.3.0');
+  assert.equal((await upd('0.3.0', { 'x-beta-ticket': ticket })).status, 204);
+  assert.equal((await upd('0.2.0')).status, 204);
+  assert.equal((await call('POST', '/api/admin/update-manifest/promote', null, {}, adm)).status, 200);
+  assert.equal((await (await upd('0.2.0')).json()).version, '0.3.0');
+  assert.equal((await call('POST', '/api/admin/beta', null, { nickname: 'Nickb', enabled: false }, adm)).body.beta, false);
 
   evA.close(); evB.close();
   console.log('rooms selftest ok');

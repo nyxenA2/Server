@@ -38,12 +38,12 @@ const TIERS = {
 // [tier, days, GGsel offer id (null = create on next run, then paste the
 // printed id here or a rerun creates a duplicate), price in rubles].
 // 90/180/360-day lots created 2026-10-03.
-// Longer plans are discounted: 90 d ~-10%, 180 d ~-15%, 360 d ~-25%.
+// Longer plans are discounted vs. 30-day plans bought back to back: 90 d -15%, 180 d -25%, 360 d -35%.
 // Mirror the prices in NovaLauncher/src/pages/SubscriptionPage.tsx PLANS.
 const TIER_LOTS = [
-  ['VIP', 30, 103260519, 159], ['VIP', 90, 103334552, 429], ['VIP', 180, 103334554, 799], ['VIP', 360, 103334556, 1399],
-  ['PRO', 30, 103260520, 299], ['PRO', 90, 103334558, 799], ['PRO', 180, 103334559, 1499], ['PRO', 360, 103334561, 2699],
-  ['MAX', 30, 103260521, 449], ['MAX', 90, 103334564, 1199], ['MAX', 180, 103334565, 2299], ['MAX', 360, 103334567, 3999],
+  ['VIP', 30, 103260519, 159], ['VIP', 90, 103334552, 405], ['VIP', 180, 103334554, 716], ['VIP', 360, 103334556, 1240],
+  ['PRO', 30, 103260520, 299], ['PRO', 90, 103334558, 762], ['PRO', 180, 103334559, 1346], ['PRO', 360, 103334561, 2332],
+  ['MAX', 30, 103260521, 449], ['MAX', 90, 103334564, 1145], ['MAX', 180, 103334565, 2021], ['MAX', 360, 103334567, 3502],
 ];
 
 const LOTS = [

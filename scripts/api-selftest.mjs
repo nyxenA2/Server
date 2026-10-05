@@ -115,7 +115,7 @@ try {
   assert.ok(Bt); ok('register B with A\'s code');
   await call('POST', '/api/send-verify-email', { token: Bt });
   await call('POST', '/api/verify-email', { token: Bt, body: { code: (await codeFrom(/\[VERIFY CODE\] apitest-b@selftest\.local → (\d{6})/g))[1] } });
-  assert.equal((await call('GET', '/api/user-status', { token: A })).body.sapphires, 65); ok('referrer got 65 sapphires');
+  assert.equal((await call('GET', '/api/user-status', { token: A })).body.sapphires, 0); ok('a bare e-mail verification pays the referrer nothing');
   assert.equal((await call('GET', '/api/user-status', { token: Bt })).body.sapphires, 25); ok('new account got 25 sapphires');
   const hist = (await call('GET', '/api/referral-history', { token: A })).body.items;
   assert.equal(hist.length, 1); assert.ok(hist[0].verified); ok('referral history');
@@ -142,7 +142,7 @@ try {
   const act = await call('POST', '/api/activate-key', { token: A, body: { key_code: 'vipkey' } });
   assert.equal(act.body.tier, 'VIP'); ok('activate tier key (case-insensitive)');
   assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'VIPKEY' } })).status, 400); ok('key is single-use');
-  assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'SAP500' } })).body.sapphires, 565); ok('sapphire key adds sapphires');
+  assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'SAP500' } })).body.sapphires, 500); ok('sapphire key adds sapphires');
   assert.ok((await call('GET', '/api/admin/keys', { headers: ADMIN })).body.keys.some((k) => k.code === 'VIPKEY' && k.used)); ok('key list shows it used');
 
   section('catalog and rentals');
@@ -167,20 +167,37 @@ try {
   assert.equal((await call('POST', '/api/rent-game', { token: A, body: { section: 'nope', days: 14, game_id: adultId } })).status, 400); ok('rent: bad section');
   assert.equal((await call('POST', '/api/rent-game', { token: A, body: { section: 'adult', days: 14, game_id: 'does-not-exist' } })).status, 400); ok('rent: game must be in the section');
   const rent = await call('POST', '/api/rent-game', { token: A, body: { section: 'adult', days: 14, game_id: adultId } });
-  assert.equal(rent.body.sapphires, 486); ok('rent a game for 79 sapphires');
+  assert.equal(rent.body.sapphires, 421); ok('rent a game for 79 sapphires');
   assert.ok((await call('GET', '/api/rentals', { token: A })).body.rentals.some((r) => r.game_id === adultId)); ok('rental is listed');
   assert.equal((await call('POST', '/api/rent-game', { token: free, body: { section: 'adult', days: 14, game_id: adultId } })).status, 403); ok('rent needs a verified e-mail');
 
   section('activation quota');
-  const gid = games[0].id, gname = games[0].name;
+  // The slot is spent by the first .lua download of a game (routes/files.js),
+  // not by the advisory confirm-activation call.
+  const gid = games[0].id;
+  const luaOf = (id) => `/storage/lua/${id}.lua`;
+  fs.mkdirSync(path.join(STORAGE, 'lua'), { recursive: true });
+  for (const id of [games[0].id, games[1].id, games[2].id, adultId]) fs.writeFileSync(path.join(STORAGE, 'lua', `${id}.lua`), 'addappid(1)');
+  const devA = { 'x-hwid': 'hw-a' };
   assert.equal((await call('POST', '/api/check-limit', { token: A })).body.remaining, 2); ok('VIP has 2 activations');
-  for (const k of [1, 2]) assert.equal((await call('POST', '/api/confirm-activation', { token: A, body: { game_id: gid, game_name: gname } })).body.success, true);
-  assert.equal((await call('POST', '/api/confirm-activation', { token: A, body: { game_id: gid, game_name: gname } })).status, 403); ok('third activation is refused');
+  assert.equal((await call('GET', luaOf(games[0].id), { token: A, headers: devA })).status, 200);
+  assert.equal((await call('GET', luaOf(games[0].id), { token: A, headers: devA })).status, 200); ok('re-download of an activated game is free');
+  assert.equal((await call('POST', '/api/check-limit', { token: A })).body.remaining, 1); ok('first download spent one slot');
+  assert.equal((await call('POST', '/api/confirm-activation', { token: A, body: { game_id: games[1].id, game_name: 'spoofed' } })).body.success, true);
+  assert.equal((await call('POST', '/api/check-limit', { token: A })).body.remaining, 1); ok('confirm-activation no longer counts');
+  assert.equal((await call('GET', luaOf(games[1].id), { token: A, headers: devA })).status, 200);
+  const third = await call('GET', luaOf(games[2].id), { token: A, headers: devA });
+  assert.equal(third.status, 403); assert.equal(third.body.error, 'Limit reached'); ok('third activation is refused at the download');
   assert.equal((await call('POST', '/api/check-limit', { token: A })).status, 403);
-  assert.equal((await call('GET', '/api/my-activations', { token: A })).body.items[0].game_id, gid); ok('activation history');
-  assert.ok((await call('GET', '/api/top-games')).body.some((g) => String(g.game_id) === String(gid))); ok('top games');
+  assert.equal((await call('POST', '/api/check-limit', { token: A, body: { game_id: gid } })).body.allowed, true); ok('check-limit lets an activated game through');
+  assert.equal((await call('GET', luaOf(adultId), { token: A, headers: devA })).status, 200); ok('a rented game costs no slot');
+  assert.ok((await call('GET', '/api/my-activations', { token: A })).body.items.some((i) => i.game_id === gid)); ok('activation history');
+  assert.ok((await call('GET', '/api/top-games')).body.every((g) => g.game_name !== 'spoofed')); ok('top games take names from the catalog');
   await call('POST', '/api/admin/reset-activations', { headers: ADMIN });
   assert.equal((await call('POST', '/api/check-limit', { token: A })).body.allowed, true); ok('admin reset gives the quota back');
+  await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-a@selftest.local', tier: 'FREE' } });
+  assert.equal((await call('GET', luaOf(adultId), { token: A, headers: devA })).status, 200); ok('a rental opens the game without the tier');
+  await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-a@selftest.local', tier: 'VIP', days: 30 } });
 
   // ───────────────────────────────────────────────────────────────── profile
   section('profile');
@@ -202,14 +219,19 @@ try {
   const ps = await call('POST', '/api/payout-settings', { token: A, body: { bank: 'tinkoff', account: '+79991234567', payout_day: 5 } });
   assert.equal(ps.body.settings.account_masked, '•••• 4567'); ok('settings saved, account masked');
   assert.equal((await call('POST', '/api/payout-settings', { token: A, body: { bank: 'tinkoff', payout_day: 6 } })).status, 409); ok('payout day is locked for 90 days');
-  await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'PAID250', type: 'sapphires', cycles: 250 } });
+  await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'PAID250', type: 'sapphires', cycles: 250, source: 'funpay' } });
   assert.equal((await call('POST', '/api/activate-key', { token: B2, body: { key_code: 'PAID250' } })).status, 200);
   const led = (await call('GET', '/api/referral-ledger', { token: A })).body;
   assert.equal(led.items.length, 1); assert.equal(led.total_earned, 137); assert.match(led.items[0].email_masked, /\*\*\*/); ok('55% commission on a paid pack, e-mail masked');
   assert.equal(led.items[0].item, 'sapphires:250'); ok('ledger says what was bought');
+  const sapA = (await call('GET', '/api/user-status', { token: A })).body.sapphires;
+  assert.ok((await call('GET', '/api/referral-history', { token: A })).body.items[0].bought); ok('history marks the friend as a buyer');
   await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'COMP100', type: 'sapphires', cycles: 100, source: 'admin' } });
   await call('POST', '/api/activate-key', { token: B2, body: { key_code: 'COMP100' } });
   assert.equal((await call('GET', '/api/referral-ledger', { token: A })).body.total_earned, 137); ok('comp keys pay no commission');
+  await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'PAID100', type: 'sapphires', cycles: 100, source: 'funpay' } });
+  await call('POST', '/api/activate-key', { token: B2, body: { key_code: 'PAID100' } });
+  assert.equal((await call('GET', '/api/user-status', { token: A })).body.sapphires, sapA); ok('the 65-sapphire bonus came with the first purchase only');
 
   // ───────────────────────────────────────────────────────────────── Discord bot
   section('discord bot');
@@ -222,7 +244,7 @@ try {
   assert.equal((await call('POST', '/api/discord/link-confirm', { headers: DISCORD, body: { discord_id: '123456', code: lcode } })).body.tier, 'VIP'); ok('link confirmed');
   assert.equal((await call('GET', '/api/discord/whoami?discord_id=123456', { headers: DISCORD })).body.login_email, 'apitest-a@selftest.local'); ok('whoami');
   assert.equal((await call('GET', '/api/user-status', { token: A })).body.discord.id, '123456'); ok('status shows the link');
-  assert.equal((await call('GET', '/api/discord/referrals?discord_id=123456', { headers: DISCORD })).body.total_earned, 137); ok('referrals view');
+  assert.equal((await call('GET', '/api/discord/referrals?discord_id=123456', { headers: DISCORD })).body.total_earned, 192); ok('referrals view');
 
   await call('POST', '/api/discord/unlink', { headers: DISCORD, body: { discord_id: '123456' } });
   assert.equal((await call('GET', '/api/discord/whoami?discord_id=123456', { headers: DISCORD })).status, 404); ok('unlink');
@@ -231,7 +253,7 @@ try {
   assert.equal((await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local')).status, 403); ok('panel needs its own secret');
   assert.equal((await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local', { headers: DISCORD })).status, 403); ok('the bot read-only secret is not enough');
   const card = (await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local', { headers: BOT })).body;
-  assert.equal(card.rentals, 1); assert.equal(card.referral_earned, 137); assert.equal(card.referral_balance, 137); ok('user card');
+  assert.equal(card.rentals, 1); assert.equal(card.referral_earned, 192); assert.equal(card.referral_balance, 192); ok('user card');
   assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 10 } })).body.sapphires, 496 + 0 + d1.awarded); ok('grant sapphires');
   assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 0 } })).status, 400);
   assert.equal((await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-b@selftest.local', tier: 'PRO', days: 30 } })).body.tier, 'PRO'); ok('set tier');
@@ -240,13 +262,13 @@ try {
   const promo = (await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 50 } })).body.key;
   assert.match(promo.code, /^NOVA-[0-9A-F]{12}$/); assert.equal(promo.source, 'admin'); ok('promo code');
   assert.equal((await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 0 } })).status, 400);
-  assert.deepEqual((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners.map((p) => [p.email, p.balance]), [['apitest-a@selftest.local', 137]]); ok('earners list');
-  assert.equal((await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 138 } })).status, 400); ok('cannot pay more than the balance');
+  assert.deepEqual((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners.map((p) => [p.email, p.balance]), [['apitest-a@selftest.local', 192]]); ok('earners list');
+  assert.equal((await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 193 } })).status, 400); ok('cannot pay more than the balance');
   const paid = (await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 100 } })).body;
-  assert.equal(paid.balance, 37); assert.equal(paid.paid, 100); ok('payout marked, balance drops');
+  assert.equal(paid.balance, 92); assert.equal(paid.paid, 100); ok('payout marked, balance drops');
   const led2 = (await call('GET', '/api/referral-ledger', { token: A })).body;
-  assert.equal(led2.balance, 37); assert.equal(led2.paid[0].amount, 100); ok('ledger shows the balance and payouts');
-  assert.equal((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners[0].balance, 37); ok('earners show what is left');
+  assert.equal(led2.balance, 92); assert.equal(led2.paid[0].amount, 100); ok('ledger shows the balance and payouts');
+  assert.equal((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners[0].balance, 92); ok('earners show what is left');
 
   section('self-service hardware reset');
   assert.equal((await call('POST', '/api/unbind-hwid', { token: A })).body.success, true); ok('unbind');
@@ -264,6 +286,54 @@ try {
 
   // ───────────────────────────────────────────────────────────────── admin, updater, licence
   section('admin, updater, licence');
+  section('devices');
+  const secret = (c) => c.repeat(64);
+  const login = (s, extra = {}) => call('POST', '/api/login', { body: { email: 'apitest-c@selftest.local', password: 'pass12345', hwid: 'whatever', device_secret: s, device_name: 'PC ' + s[0], ...extra } });
+  const T1 = (await login(secret('1'))).body.token;
+  assert.ok(T1); ok('a device login needs no matching MachineGuid');
+  const T2 = (await login(secret('2'))).body.token;
+  const devs = (await call('GET', '/api/devices', { token: T2 })).body;
+  assert.equal(devs.devices.length, 2); assert.ok(devs.devices.find((d) => d.name === 'PC 2').current); ok('device list, current marked');
+  const full = await login(secret('3'));
+  assert.equal(full.status, 409); assert.equal(full.body.devices.length, 2); ok('third device hits the limit');
+  const id1 = devs.devices.find((d) => d.name === 'PC 1').id;
+  const T3 = (await login(secret('3'), { replace_device: id1 })).body.token;
+  assert.ok(T3); assert.equal((await call('GET', '/api/user-status', { token: T1 })).status, 401); ok('replacing a device signs it out');
+  assert.equal((await login(secret('4'), { replace_device: devs.devices.find((d) => d.name === 'PC 2').id })).status, 429); ok('one swap per week');
+  assert.equal((await call('POST', '/api/devices/remove', { token: T3, body: { id: devs.devices.find((d) => d.name === 'PC 2').id } })).status, 429); ok('removing counts as the swap');
+  assert.equal((await call('POST', '/api/register', { body: { email: 'farm@yopmail.com', password: 'pass12345', hwid: 'hw-farm' } })).body.error, 'Disposable email'); ok('throwaway inboxes refused');
+  // One active launcher: a second device's event stream takes over.
+  const sse = async (token) => {
+    const ctl = new AbortController();
+    const r = await fetch(B + '/api/events', { headers: { authorization: 'Bearer ' + token, 'x-forwarded-for': clientIp }, signal: ctl.signal });
+    const reader = r.body.getReader();
+    let text = '';
+    const read = (async () => { try { for (;;) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); } } catch { /* aborted */ } })();
+    return { ctl, read, text: () => text };
+  };
+  const s2 = await sse(T2);
+  await sleep(200);
+  const s3 = await sse(T3);
+  await s2.read;
+  assert.match(s2.text(), /session_replaced/); ok('the older device is told it was replaced');
+  const lua0 = `/storage/lua/${games[0].id}.lua`;
+  assert.equal((await call('GET', lua0, { token: T2 })).status, 409); ok('and gets no downloads while the other plays');
+  assert.equal((await call('GET', lua0, { token: T3 })).status, 200); ok('the active device does');
+  assert.equal((await call('GET', '/api/events?passive=1', { token: T2 })).status, 409); ok("the old PC's network helper can't take the account back");
+  s3.ctl.abort();
+
+  section('abuse guards');
+  await call('POST', '/api/discord/link-request', { headers: DISCORD, body: { discord_id: '777', email: 'apitest-a@selftest.local' } });
+  for (let i = 0; i < 5; i++) await call('POST', '/api/discord/link-confirm', { headers: DISCORD, body: { discord_id: '777', code: '000000' } });
+  assert.equal((await call('POST', '/api/discord/link-confirm', { headers: DISCORD, body: { discord_id: '777', code: '000000' } })).body.error, 'No link requested'); ok('5 wrong link codes burn the code');
+  // Upgrade VIP -> MAX: the VIP days left convert at the 30-day price ratio, not 1:1.
+  const before = Date.parse((await call('GET', '/api/user-status', { token: A })).body.tier_expiry);
+  await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'MAXUP', type: 'tier_upgrade', tier: 'MAX', cycles: 10 } });
+  await call('POST', '/api/activate-key', { token: A, body: { key_code: 'MAXUP' } });
+  const upg = (await call('GET', '/api/user-status', { token: A })).body;
+  const want = Date.now() + 30 * 864e5 + (before - Date.now()) * 159 / 449;
+  assert.equal(upg.tier, 'MAX'); assert.ok(Math.abs(Date.parse(upg.tier_expiry) - want) < 60e3, 'upgrade kept lower-tier days 1:1'); ok('upgrade converts the remaining days');
+
   assert.equal((await call('POST', '/api/admin/revoke-user', { headers: ADMIN, body: { email: 'apitest-a@selftest.local' } })).body.success, true);
   assert.equal((await call('GET', '/api/user-status', { token: A })).body.error, 'Token revoked'); ok('revoke-user kills old tokens');
   assert.equal((await call('POST', '/license/validate', { body: { token: free } })).body.tier, 'free'); ok('licence validate');
@@ -277,6 +347,8 @@ try {
   assert.ok((await call('GET', '/api/notifications')).body.some((x) => x.kind === 'update' && x.title === 'Nova Launcher v9.0.0')); ok('an update posts a notification');
   assert.equal((await call('GET', '/api/steam-desc/999')).body.description, null); ok('steam-desc: unknown id, no network');
   assert.equal((await call('GET', '/plugins/list')).status, 404); ok('plugin routes are gone');
+  const health = (await call('GET', '/api/health')).body;
+  assert.equal(health.ok, true); assert.equal(typeof health.rooms, 'number'); assert.equal(typeof health.online, 'number'); ok('health: database, lobbies, online');
 
   // ───────────────────────────────────────────────────────────────── gated files
   section('gated files');

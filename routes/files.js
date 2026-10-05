@@ -4,9 +4,10 @@ const express = require('express');
 const path = require('path');
 const crypto = require('crypto');
 const db = require('../db');
-const { DOWNLOAD_TOKEN_KEY, staticOptions, storagePath } = require('../lib/config');
-const { normEmail, requireAuth, deviceMatches } = require('../lib/auth');
-const { catalog, userCanDownloadApp } = require('../lib/catalog');
+const { DOWNLOAD_TOKEN_KEY, staticOptions, storagePath, CYCLE_TIME, TIER_LIMITS } = require('../lib/config');
+const { normEmail, requireAuth, deviceMatches, refreshUserStatus } = require('../lib/auth');
+const { inUseElsewhere } = require('../lib/sessions');
+const { catalog, userCanDownloadApp, hasRental } = require('../lib/catalog');
 
 const router = express.Router();
 
@@ -17,7 +18,6 @@ const router = express.Router();
 // default-deny branch. Lowercase — normalizedPath() lowercases before matching.
 const PUBLIC_STORAGE_PREFIXES = [
   '/steamtools.zip',
-  '/grimzapret.zip',
 ];
 // GrimZapret.zip/lua/manifests/Online/ are ~3GB — kept out of the repo.
 // Point STORAGE_DIR at wherever that data actually lives (see Server/.env).
@@ -95,6 +95,28 @@ function rewriteOnlineUrlForExclusive(req, isOnline, appId) {
   }
 }
 
+// The activation quota is spent here, on the first download of a game's .lua —
+// the one file every activation has to fetch. The launcher's own
+// check-limit / confirm-activation calls are advisory: the client decided
+// whether to send them, so a patched client used to skip the quota entirely.
+// Re-downloads of an already activated game and rented games are free.
+// Returns null when the download may go ahead, else the 403 body.
+function chargeActivation(user, appId) {
+  const id = String(appId);
+  if (hasRental(user, id) || db.hasUserActivation(user.email, id)) return null;
+  const u = refreshUserStatus({ ...db.getUserByEmail(user.email) ?? user });
+  const limit = (TIER_LIMITS[String(u.tier).toUpperCase()] ?? 1) + (u.extra_activations || 0);
+  if (u.activations_this_cycle >= limit) {
+    db.saveUser(u);
+    return { error: 'Limit reached', reset_in: CYCLE_TIME - (Date.now() - u.last_cycle_start) };
+  }
+  db.saveUser({ ...u, activations_this_cycle: u.activations_this_cycle + 1 });
+  const name = catalog.GAME_NAMES.get(id) ?? id;
+  try { db.recordGameActivation(id, name); } catch {}
+  db.recordUserActivation(user.email, id, name);
+  return null;
+}
+
 function fileGate(req, res, next) {
   const p = normalizedPath(req);
   if (p === null) return res.status(400).json({ error: 'Malformed path' });
@@ -147,6 +169,8 @@ function fileGate(req, res, next) {
     const user = db.getUserByEmail(normEmail(email));
     if (!user || !userCanDownloadApp(user, appId))
       return res.status(403).json({ error: 'Insufficient tier for this game' });
+    const over = isLua && chargeActivation(user, appId);
+    if (over) return res.status(403).json(over);
 
     // Burn the nonce only once the request is actually going to be served —
     // marking it earlier meant a mismatched/forbidden request consumed the
@@ -161,12 +185,16 @@ function fileGate(req, res, next) {
   if (!user) return;
   if (!deviceMatches(req))
     return res.status(403).json({ error: 'Device mismatch' });
+  if (inUseElsewhere(req, user.email))
+    return res.status(409).json({ error: 'Account in use on another device' });
 
   const appId = appIdForFile(p, { isLua, isManifest, isOnline });
   if (appId === null)
     return res.status(403).json({ error: 'Unknown file' });
   if (!userCanDownloadApp(user, appId))
     return res.status(403).json({ error: 'Insufficient tier for this game' });
+  const over = isLua && chargeActivation(user, appId);
+  if (over) return res.status(403).json(over);
   rewriteOnlineUrlForExclusive(req, isOnline, appId);
   return next();
 }

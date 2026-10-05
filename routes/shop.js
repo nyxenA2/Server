@@ -3,7 +3,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const db = require('../db');
-const { CYCLE_TIME, TIER_RANK } = require('../lib/config');
+const { CYCLE_TIME, TIER_RANK, TIER_PRICE_30D } = require('../lib/config');
 const { requireAuth } = require('../lib/auth');
 const { authLimiter } = require('../lib/limiters');
 const { catalog } = require('../lib/catalog');
@@ -152,14 +152,26 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
     const duration    = (key.cycles || 1) * CYCLE_TIME;
     const currentRank = TIER_RANK[user.tier] ?? 0;
     const newRank     = TIER_RANK[newTier]   ?? 0;
-    const currentActive = user.exp_date && user.exp_date > Date.now();
+    // STAFF has no exp_date: a key would turn it into an expiring public plan.
+    if (user.tier === 'STAFF')
+      return res.status(400).json({ error: 'STAFF account: tier keys do not apply' });
+    const now = Date.now();
+    const currentActive = user.exp_date && user.exp_date > now;
     // A lower-rank key while a higher tier is still running would silently
     // downgrade the account — reject instead of wasting/misusing the key.
     if (newRank < currentRank && currentActive)
       return res.status(400).json({ error: `Already on a higher tier (${user.tier}) until it expires` });
-    user.exp_date = (newRank >= currentRank && currentActive)
-      ? user.exp_date + duration
-      : Date.now() + duration;
+    if (!currentActive) {
+      user.exp_date = now + duration;
+    } else if (newRank === currentRank) {
+      user.exp_date += duration;
+    } else {
+      // Upgrade: the days left on the cheaper tier are converted at the price
+      // ratio — extending them 1:1 sold e.g. a year of VIP as a year of MAX.
+      const left = user.exp_date - now;
+      const rate = (TIER_PRICE_30D[user.tier] ?? 0) / (TIER_PRICE_30D[newTier] ?? Infinity);
+      user.exp_date = now + duration + Math.floor(left * rate);
+    }
     user.tier = newTier;
   } else if (reward === 'reset_cooldown') {
     user.last_cycle_start       = Date.now();
@@ -180,6 +192,10 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
   // 1 ruble per sapphire. Comp keys (source 'admin') never pay: no real
   // purchase happened.
   const REFERRAL_COMMISSION_RATE = 0.55;
+  // Flat sapphire bonus for the referrer on the referred account's FIRST paid
+  // purchase (no cap). It used to be paid on email verification, which a
+  // throwaway inbox satisfies for free. Mirrors the launcher's ReferralBonusModal.
+  const REFERRAL_BONUS = 65;
   const paidRub = key.source === 'ggsel' ? (key.rub || 0)
     : key.source === 'funpay' && reward === 'sapphires' ? (key.cycles || 0) : 0;
   let payout = null;
@@ -195,6 +211,7 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
         key_code: key.code,
         // What was bought, formatted by the launcher: 'sapphires:<n>' or 'tier:<TIER>:<days>'.
         item: reward === 'sapphires' ? `sapphires:${key.cycles || 0}` : `tier:${key.tier}:${(key.cycles || 0) * 3}`,
+        bonus: db.hasReferralPayoutFor(user.email) ? 0 : REFERRAL_BONUS,
       };
     }
   }

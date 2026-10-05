@@ -71,4 +71,55 @@ module.exports = [
     name: 'drop-discord-cabinets',
     up: (db) => db.exec('DROP TABLE discord_cabinets; DROP TABLE discord_events;'),
   },
+  {
+    // Error reports players send from the launcher profile, and the accounts that
+    // get launcher updates before everyone else (the beta channel).
+    name: 'reports-and-beta',
+    up: (db) => db.exec(`
+      CREATE TABLE reports (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        email      TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        version    TEXT,
+        channel    TEXT NOT NULL DEFAULT 'stable',
+        note       TEXT,
+        payload    TEXT NOT NULL
+      );
+      CREATE INDEX idx_reports_created ON reports (created_at DESC);
+      CREATE TABLE beta_testers (
+        email    TEXT PRIMARY KEY,
+        added_at INTEGER NOT NULL
+      );
+    `),
+  },
+  {
+    // IPs each account registers/logs in from, to flag self-referral cashback
+    // (a referrer and its "referred" buyer on one IP) before paying it out.
+    name: 'account_ips',
+    up: (db) => db.exec(`
+      CREATE TABLE account_ips (
+        email   TEXT NOT NULL,
+        ip      TEXT NOT NULL,
+        last_at INTEGER NOT NULL,
+        PRIMARY KEY (email, ip)
+      );
+      CREATE INDEX idx_account_ips_ip ON account_ips (ip);
+    `),
+  },
+  {
+    // Launcher devices replace the MachineGuid binding: up to MAX_DEVICES per
+    // account, each a random id the launcher keeps DPAPI-sealed. `id` is the
+    // sha256 of that secret (it rides in the JWT as `did`).
+    name: 'devices',
+    up: (db) => db.exec(`
+      CREATE TABLE devices (
+        email      TEXT NOT NULL,
+        id         TEXT NOT NULL,
+        name       TEXT,
+        created_at INTEGER NOT NULL,
+        last_seen  INTEGER NOT NULL,
+        PRIMARY KEY (email, id)
+      );
+    `),
+  },
 ];

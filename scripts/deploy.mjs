@@ -2,32 +2,58 @@
 // catalog: it lives in the VPS database and is edited there by Game Adder / the
 // bot's /add, so it is never uploaded; after a server deploy its current state
 // is written to catalog.snapshot.json (commit it: history of catalog changes).
-// Everything listed in CODE is packed into one tarball, unpacked into a staging dir on the VPS, syntax-
-// checked there, and only then copied over the live files (each replaced file
-// goes into .bak-<ts>.tgz; the newest 3 archives are kept), then pm2 restarts.
+//
 //   node scripts/deploy.mjs                  server only
 //   node scripts/deploy.mjs --bot            server + Discord bot
 //   node scripts/deploy.mjs --site           server + website (next build + upload)
 //   node scripts/deploy.mjs --no-server ...  skip the server (e.g. --no-server --site)
 //   node scripts/deploy.mjs --dry ...        build the tarballs, print the remote script, touch nothing
+//   --skip-tests   don't run the local self-tests first (emergencies only)
+//   --dirty        deploy although a repo has uncommitted changes (recorded in /api/health)
+//   --yes          don't ask before cutting open lobbies off
+//
+// What happens:
+//   1. Locally: the self-tests (server: api/friends/rooms/schema/mirror-check;
+//      bot: node --check), a check that each repo is committed (or --dirty),
+//      the site build. Any failure stops here, nothing on the VPS changed.
+//   2. VPS pre-check (server only): /api/health of the running build — how
+//      many lobbies and online players the restart will cut off; asks first if
+//      lobbies are open (they live in memory only).
+//   3. One tarball per part, unpacked into a staging dir, syntax-checked there,
+//      then copied over the live files (each replaced set goes into
+//      .bak-<ts>.tgz, newest 3 kept; files no longer in the repo are removed
+//      from lib/ routes/ commands/). Before the server restart the database
+//      gets a snapshot (backups/pre-deploy-<ts>.db, newest 5 kept).
+//   4. Health: the server must answer /api/health {ok:true} with this
+//      deploy's timestamp within ~20 s, the bot must stay "online" in pm2. If not, that
+//      part's files come back from .bak and it restarts — an automatic
+//      rollback. The database is NOT rolled back (migrations only add, older
+//      code runs on a newer schema); the snapshot is there for a manual restore.
 // SSH access comes from lib/vps.mjs (DPAPI-saved passphrase, temporary key
-// copy deleted at the end). Every ssh/scp costs a full handshake (~2-5 s), so
-// the whole deploy is 3 connections at most.
-import { execFileSync } from 'node:child_process';
+// copy deleted at the end). Every ssh/scp costs a full handshake (~2-5 s): the
+// deploy uses 4 connections at most.
+import { execFileSync, execSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { HOST, openVps } from './lib/vps.mjs';
 
 const SERVER_DIR = '/root/nova-server';
 const BOT_DIR = '/root/nova-discord-bot';
 const SITE_DIR = '/var/www/grimunlocked.cc';
+const HEALTH = 'http://127.0.0.1:4000/api/health';
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOT_ROOT = path.join(ROOT, '..', 'DiscordBot');
 const SITE_ROOT = path.join(ROOT, '..', 'NovaWebsite');
-const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'mods.js', 'scripts/catalog-cli.mjs', 'scripts/lib/gameZip.mjs', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js'];
+const VERSION_FILE = 'deploy-version.json'; // gitignored, written per deploy
+const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'mods.js', 'scripts/catalog-cli.mjs', 'scripts/lib/gameZip.mjs', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js', VERSION_FILE];
 const BOT_CODE = ['index.js', 'deploy-commands.js', 'package.json', 'package-lock.json', 'knowledge.md', 'commands', 'lib'];
+// Folders whose files are fully owned by the repo: anything there that the new
+// tarball doesn't carry is a deleted file and goes.
+const SERVER_OWNED = ['lib', 'routes'];
+const BOT_OWNED = ['commands', 'lib'];
 
 const args = new Set(process.argv.slice(2));
 const doServer = !args.has('--no-server');
@@ -41,7 +67,7 @@ const remoteTmp = `/tmp/${tag}`;
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'nova-deploy-'));
 let vps = null; // not opened for --dry: no key, no connection
 const ssh = (cmd) => vps.ssh(cmd);
-const scp = (args) => vps.scp(args);
+const scp = (a) => vps.scp(a);
 // tar to stdout with cwd set, so neither GNU tar (reads "C:" as a remote
 // host) nor Windows' bsdtar ever sees an absolute Windows path.
 const pack = (cwd, files, name) => {
@@ -50,62 +76,152 @@ const pack = (cwd, files, name) => {
   return out;
 };
 
+/** { commit, dirty } of a repo — uncommitted or untracked files among the
+ * deployed `paths` count — and refuses to go on unless --dirty. */
+function gitState(dir, name, paths) {
+  const commit = execFileSync('git', ['-C', dir, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
+  const dirty = execFileSync('git', ['-C', dir, 'status', '--porcelain', '--', ...paths], { encoding: 'utf8' }).trim() !== '';
+  if (dirty && !args.has('--dirty')) {
+    throw new Error(`${name}: uncommitted changes — commit them, or pass --dirty to deploy the working tree as is`);
+  }
+  return { commit, dirty };
+}
+
+async function confirm(question) {
+  if (args.has('--yes') || !process.stdin.isTTY) return args.has('--yes');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const a = await rl.question(`${question} [y/N] `);
+  rl.close();
+  return /^y/i.test(a.trim());
+}
+
+// Remote shell: restores the .bak of a part and restarts it.
+const restoreServer = `(cd ${SERVER_DIR} && tar xzf .bak-${ts}.tgz && { cmp -s package-lock.json ${remoteTmp}/server/package-lock.json || npm ci --omit=dev 2>&1 | tail -2; } ; pm2 restart grim-server --update-env > /dev/null)`;
+const restoreBot = `(cd ${BOT_DIR} && tar xzf .bak-${ts}.tgz && { cmp -s package-lock.json ${remoteTmp}/bot/package-lock.json || npm ci --omit=dev 2>&1 | tail -1; } ; pm2 restart grim-bot > /dev/null)`;
+// Removes files under the owned folders that the staged copy doesn't have.
+const pruneStale = (live, staged, dirs) =>
+  `(cd ${live} && for f in $(find ${dirs.join(' ')} -type f 2>/dev/null); do [ -e "${staged}/$f" ] || { rm -f "$f"; echo "removed stale $f"; }; done)`;
+
 try {
-  if (!dry) vps = openVps();
+  // ── 1. Local checks ────────────────────────────────────────────────────────
+  const version = { at: new Date().toISOString() };
+  if (doServer) Object.assign(version, gitState(ROOT, 'Server', CODE.filter((f) => f !== VERSION_FILE)));
+  if (doBot) version.bot = gitState(BOT_ROOT, 'DiscordBot', BOT_CODE);
+  if (doSite) version.site = gitState(SITE_ROOT, 'NovaWebsite', ['app', 'components', 'lib', 'public', 'package.json', 'package-lock.json', 'next.config.ts']);
+
+  if (!args.has('--skip-tests')) {
+    if (doServer) {
+      for (const t of ['api-selftest.mjs', 'friends-selftest.mjs', 'rooms-selftest.mjs', 'schema-selftest.mjs', 'mirror-check.mjs']) {
+        console.log(`· test ${t}`);
+        try {
+          execFileSync('node', [path.join('scripts', t)], { cwd: ROOT, stdio: 'pipe', timeout: 180_000 });
+        } catch (e) {
+          console.log(String(e.stdout ?? '').split('\n').slice(-15).join('\n'));
+          console.error(String(e.stderr ?? '').split('\n').slice(-10).join('\n'));
+          throw new Error(`${t} failed — nothing was deployed (--skip-tests to override)`);
+        }
+      }
+    }
+    if (doBot) {
+      console.log('· bot: node --check');
+      const files = execFileSync('git', ['-C', BOT_ROOT, 'ls-files', '*.js'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+      for (const f of files) execFileSync('node', ['--check', path.join(BOT_ROOT, f)], { stdio: 'inherit' });
+    }
+  }
+
   const uploads = [];
-  const steps = ['set -e', `mkdir -p ${remoteTmp} && mv /tmp/${tag}-*.tgz ${remoteTmp}/ && cd ${remoteTmp}`];
+  if (doServer) {
+    writeFileSync(path.join(ROOT, VERSION_FILE), JSON.stringify(version));
+    try {
+      uploads.push(pack(ROOT, CODE, 'server'));
+    } finally {
+      rmSync(path.join(ROOT, VERSION_FILE), { force: true });
+    }
+  }
+  if (doBot) uploads.push(pack(BOT_ROOT, BOT_CODE, 'bot'));
+  if (doSite) {
+    rmSync(path.join(SITE_ROOT, 'out'), { recursive: true, force: true });
+    execSync('npm run build', { cwd: SITE_ROOT, stdio: 'inherit' });
+    uploads.push(pack(path.join(SITE_ROOT, 'out'), ['.'], 'site'));
+  }
+  if (!uploads.length) throw new Error('nothing to deploy');
+
+  // ── 2. VPS pre-check ───────────────────────────────────────────────────────
+  if (!dry) vps = openVps();
+  if (doServer && !dry) {
+    let live = null;
+    try { live = JSON.parse(ssh(`curl -s -m 5 ${HEALTH}`)); } catch { /* old build without /api/health, or it is down */ }
+    if (live) {
+      console.log(`live: commit ${live.commit ?? '?'}${live.dirty ? ' (dirty)' : ''}, ${live.online ?? '?'} online, ${live.rooms ?? '?'} lobbies open`);
+      if (live.rooms > 0 && !(await confirm(`${live.rooms} lobbies are open — the restart closes them. Deploy now?`))) {
+        throw new Error('cancelled: lobbies open (wait, or pass --yes)');
+      }
+    }
+  }
+
+  // ── 3. Remote script ───────────────────────────────────────────────────────
+  const steps = ['set -e', `mkdir -p ${remoteTmp} && mv /tmp/${tag}-*.tgz ${remoteTmp}/ && cd ${remoteTmp}`, 'failed=""'];
 
   if (doServer) {
-    uploads.push(pack(ROOT, CODE, 'server'));
     steps.push(
       `mkdir server && tar xzf ${tag}-server.tgz -C server --no-same-owner`,
       `(cd server && for f in $(find . -name '*.js' -not -path './node_modules/*'); do node --check "$f"; done)`,
       `cmp -s server/package-lock.json ${SERVER_DIR}/package-lock.json && lock=same || lock=changed`,
       // One archive of what is about to be replaced.
       `(cd ${SERVER_DIR} && tar czf .bak-${ts}.tgz $(for f in ${CODE.join(' ')}; do [ -e "$f" ] && echo "$f"; done) && ls -1t .bak-*.tgz | tail -n +4 | xargs -r rm -f)`,
+      // Database snapshot before the new code (and its migrations) starts.
+      `(cd ${SERVER_DIR} && mkdir -p backups && node -e "require('dotenv').config(); const D=require('better-sqlite3'); new D(process.env.GRIM_DB_PATH||'grim.db',{readonly:true}).backup('backups/pre-deploy-${ts}.db').then(()=>console.log('db snapshot backups/pre-deploy-${ts}.db'))" && ls -1t backups/pre-deploy-*.db | tail -n +6 | xargs -r rm -f)`,
       `cp -r server/. ${SERVER_DIR}/`,
+      pruneStale(SERVER_DIR, `${remoteTmp}/server`, SERVER_OWNED),
       `if [ $lock = changed ]; then (cd ${SERVER_DIR} && npm ci --omit=dev 2>&1 | tail -2); fi`,
       'pm2 restart grim-server --update-env > /dev/null && echo "server restarted"',
     );
   }
 
-  // 3. Bot.
   if (doBot) {
-    uploads.push(pack(BOT_ROOT, BOT_CODE, 'bot'));
     steps.push(
+      `mkdir bot && tar xzf ${tag}-bot.tgz -C bot --no-same-owner`,
+      `(cd bot && for f in $(find . -name '*.js' -not -path './node_modules/*'); do node --check "$f"; done)`,
+      `cmp -s bot/package-lock.json ${BOT_DIR}/package-lock.json && botlock=same || botlock=changed`,
       `(cd ${BOT_DIR} && tar czf .bak-${ts}.tgz ${BOT_CODE.join(' ')} && ls -1t .bak-*.tgz | tail -n +4 | xargs -r rm -f)`,
-      `tar xzf ${tag}-bot.tgz -C ${BOT_DIR} --no-same-owner`,
-      `(cd ${BOT_DIR} && npm ci --omit=dev 2>&1 | tail -1) && pm2 restart grim-bot > /dev/null && echo "bot restarted"`,
+      `cp -r bot/. ${BOT_DIR}/`,
+      pruneStale(BOT_DIR, `${remoteTmp}/bot`, BOT_OWNED),
+      `if [ $botlock = changed ]; then (cd ${BOT_DIR} && npm ci --omit=dev 2>&1 | tail -1); fi`,
+      'pm2 restart grim-bot > /dev/null && echo "bot restarted"',
     );
   }
 
-  // 4. Website: static export, swapped in with --delete so stale hashed
-  // chunks from older builds don't pile up.
+  // Website: static export, swapped in with --delete so stale hashed chunks
+  // from older builds don't pile up.
   if (doSite) {
-    rmSync(path.join(SITE_ROOT, 'out'), { recursive: true, force: true });
-    execFileSync('npm', ['run', 'build'], { cwd: SITE_ROOT, stdio: 'inherit', shell: true });
-    uploads.push(pack(path.join(SITE_ROOT, 'out'), ['.'], 'site'));
     steps.push(
       `mkdir site && tar xzf ${tag}-site.tgz -C site --no-same-owner && chmod -R a+rX site`,
       `rsync -a --delete site/ ${SITE_DIR}/ && echo "site updated"`,
     );
   }
 
-  if (!uploads.length) throw new Error('nothing to deploy');
+  // ── 4. Health, rollback ────────────────────────────────────────────────────
   if (doServer) {
     steps.push(
-      'sleep 4', // let pm2 boot it
-      'pm2 logs grim-server --lines 6 --nostream --no-color | tail -6',
-      'curl -s -o /dev/null -w "health %{http_code}\\n" http://127.0.0.1:4000/api/mods',
+      'ok=""',
+      `for i in $(seq 1 20); do sleep 1; h=$(curl -s -m 3 ${HEALTH} || true); case "$h" in *'"ok":true'*'"at":"${version.at}"'*) ok=1; break;; esac; done`,
+      `if [ -n "$ok" ]; then echo "server health ok: $h"; else echo "SERVER UNHEALTHY — rolling back"; pm2 logs grim-server --lines 15 --nostream --no-color | tail -15; ${restoreServer}; failed="$failed server"; fi`,
     );
   }
-  steps.push(`cd / && rm -rf ${remoteTmp}`);
+  if (doBot) {
+    steps.push(
+      'sleep 5',
+      `if pm2 jlist | node -e "const l=JSON.parse(require('fs').readFileSync(0,'utf8')).find(p=>p.name==='grim-bot'); process.exit(l&&l.pm2_env.status==='online'&&Date.now()-l.pm2_env.pm_uptime>=4000?0:1)"; then echo "bot online"; else echo "BOT NOT ONLINE — rolling back"; pm2 logs grim-bot --lines 15 --nostream --no-color | tail -15; ${restoreBot}; failed="$failed bot"; fi`,
+    );
+  }
+  steps.push(`cd / && rm -rf ${remoteTmp}`, 'if [ -n "$failed" ]; then echo "ROLLED BACK:$failed"; exit 3; fi');
 
   if (dry) {
     for (const f of uploads) {
       const files = execFileSync('tar', ['-tzf', path.basename(f)], { cwd: tmp, encoding: 'utf8' }).trim().split('\n');
       console.log(`${path.basename(f)}: ${files.length} entries (${files.slice(0, 6).join(', ')}${files.length > 6 ? ', …' : ''})`);
     }
+    console.log(`version: ${JSON.stringify(version)}`);
     console.log(steps.join('\n'));
   } else {
     scp([...uploads, `${HOST}:/tmp/`]);
@@ -113,15 +229,18 @@ try {
       console.log(ssh(steps.join('\n')));
     } catch (e) {
       console.log(e.stdout ?? '');
-      throw e;
+      throw new Error(String(e.stdout ?? '').includes('ROLLED BACK') ? 'deploy failed health checks and was rolled back (see above)' : e.message);
     }
     if (doServer) {
       // The VPS catalog, as one game per line, next to the code.
       writeFileSync(path.join(ROOT, 'catalog.snapshot.json'), ssh(`cd ${SERVER_DIR} && node scripts/catalog-cli.mjs export`));
-      const dirty = execFileSync('git', ['-C', ROOT, 'status', '--porcelain', 'catalog.snapshot.json'], { encoding: 'utf8' }).trim();
-      console.log(dirty ? 'catalog.snapshot.json updated from the VPS (changed — commit it)' : 'catalog.snapshot.json matches the VPS');
+      const changed = execFileSync('git', ['-C', ROOT, 'status', '--porcelain', 'catalog.snapshot.json'], { encoding: 'utf8' }).trim();
+      console.log(changed ? 'catalog.snapshot.json updated from the VPS (changed — commit it)' : 'catalog.snapshot.json matches the VPS');
     }
   }
+} catch (e) {
+  console.error(`\ndeploy: ${e.message}`);
+  process.exitCode = 1;
 } finally {
   vps?.close();
   rmSync(tmp, { recursive: true, force: true });

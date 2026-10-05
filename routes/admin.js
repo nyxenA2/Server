@@ -13,24 +13,22 @@ router.post('/api/admin/add-key', adminLimiter, (req, res) => {
   const { code, type, reward_type, tier, cycles, source } = req.body;
   if (!code || !type)
     return res.status(400).json({ error: 'Missing code or type' });
-  const validTypes = ['tier_upgrade', 'plus_one', 'reset_cooldown', 'multi_use', 'sapphires', 'discount'];
+  const validTypes = ['tier_upgrade', 'plus_one', 'reset_cooldown', 'multi_use', 'sapphires'];
   if (!validTypes.includes(type))
     return res.status(400).json({ error: `Invalid type. Valid: ${validTypes.join(', ')}` });
   if (type === 'tier_upgrade' && !tier)
     return res.status(400).json({ error: 'tier required for tier_upgrade' });
   if (type === 'multi_use' && !reward_type)
     return res.status(400).json({ error: 'reward_type required for multi_use' });
-  // "cycles" doubles as a plain number here — sapphire amount granted for
-  // type 'sapphires', flat sapphire discount for type 'discount'. Reuses the
-  // existing column instead of a schema change for either one-off type.
+  // "cycles" doubles as the sapphire amount for type 'sapphires'.
   if (type === 'sapphires' && !cycles)
     return res.status(400).json({ error: 'cycles (sapphire amount) required for sapphires' });
-  if (type === 'discount' && !cycles)
-    return res.status(400).json({ error: 'cycles (sapphire discount amount) required for discount' });
-  // 'funpay' (default) = an actual paid sapphire pack — the only source that
-  // pays a referral commission on redemption. Pass source: 'admin' for a
-  // comp/goodwill sapphire key so it doesn't look like a real purchase in
-  // someone's referral ledger and doesn't pay out real money for nothing.
+  if (cycles !== undefined && (!Number.isInteger(cycles) || cycles < 1))
+    return res.status(400).json({ error: 'cycles must be a positive integer' });
+  // 'admin' (default) = a comp/goodwill key: no referral commission. Pass
+  // source: 'funpay' only for a key that is an actual paid sapphire pack —
+  // the default used to be 'funpay', so a forgotten field paid a referrer
+  // real rubles for a gift.
   const validSources = ['funpay', 'admin'];
   if (source !== undefined && !validSources.includes(source))
     return res.status(400).json({ error: `Invalid source. Valid: ${validSources.join(', ')}` });
@@ -40,7 +38,7 @@ router.post('/api/admin/add-key', adminLimiter, (req, res) => {
     tier:        tier ? String(tier).toUpperCase() : null,
     cycles:      cycles ?? 1,
     used:        false, used_by: [],
-    source:      source ?? 'funpay',
+    source:      source ?? 'admin',
   };
   db.saveKey(keyObj);
   console.log(`[ADMIN] Ключ создан:`, keyObj);
@@ -56,7 +54,7 @@ router.post('/api/admin/revoke-user', adminLimiter, (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'Missing email' });
-  const user = db.getUserByEmail(String(email).trim());
+  const user = db.getUserByEmail(normEmail(email));
   if (!user) return res.status(404).json({ error: 'User not found' });
   db.saveUser({ ...user, token_version: (user.token_version ?? 0) + 1 });
   console.log(`[ADMIN] Токены отозваны для ${user.email} (tv → ${(user.token_version ?? 0) + 1})`);

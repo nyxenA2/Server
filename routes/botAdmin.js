@@ -33,8 +33,10 @@ function botAdminCard(user) {
     ...discordAccountPayload(user),
     referred_by:     user.referred_by ?? null,
     hwid_bound:      !String(user.hwid).startsWith('unbound:'),
+    devices:         db.listDevices(user.email).map((d) => d.name || d.id.slice(0, 8)),
     discord_id:      db.getDiscordLinkByEmail(user.email)?.discord_id ?? null,
     rentals:         db.getActiveRentals(user.email).length,
+    beta:            db.isBetaTester(user.email),
     referral_earned: db.getReferralEarnings(user.email),
     referral_balance: db.getReferralEarnings(user.email) - db.getReferralPaid(user.email),
   };
@@ -57,13 +59,23 @@ router.post('/api/bot-admin/user/revoke', (req, res) => {
   res.json(botAdminCard(db.saveUser({ ...user, token_version: (user.token_version ?? 0) + 1 })));
 });
 
-// Frees the account's hardware binding (new PC, Windows reinstall): the next
-// launcher login binds the new machine. Old tokens die through the hwid claim
-// check in tokenStillValid.
+// Frees every hardware binding (new PC, Windows reinstall): the old
+// MachineGuid one and all launcher devices; the next login adds the PC it
+// runs on. Tokens of the removed devices die in tokenStillValid.
 router.post('/api/bot-admin/user/unbind-hwid', (req, res) => {
   const user = botAdminUser(req, res);
   if (!user) return;
+  db.clearDevices(user.email);
   res.json(botAdminCard(db.rebindHwid(user.email, `unbound:${user.email}`)));
+});
+
+// Beta channel (launcher updates before everyone else). No `enabled` = toggle.
+router.post('/api/bot-admin/user/beta', (req, res) => {
+  const user = botAdminUser(req, res);
+  if (!user) return;
+  const on = typeof req.body.enabled === 'boolean' ? req.body.enabled : !db.isBetaTester(user.email);
+  db.setBetaTester(user.email, on);
+  res.json(botAdminCard(user));
 });
 
 router.post('/api/bot-admin/user/sapphires', (req, res) => {
@@ -140,6 +152,7 @@ router.get('/api/bot-admin/earners', (_req, res) => {
     referred: db.countReferralUsers(u.referral_code),
     earned: db.getReferralEarnings(u.email),
     balance: db.getReferralEarnings(u.email) - db.getReferralPaid(u.email),
+    shared_ip_buyers: new Set(db.getReferralPayouts(u.email).map((r) => r.referred_email).filter((e) => db.sharedIps(u.email, e).length)).size,
   })).filter((u) => u.balance > 0).sort((a, b) => b.balance - a.balance);
   res.json({ earners });
 });
@@ -152,7 +165,9 @@ function payoutsView(user) {
     total,
     paid,
     balance: total - paid,
-    payouts: db.getReferralPayouts(user.email, 25),
+    // shared_ip: the buyer has logged in from an IP this referrer also used —
+    // likely the referrer's own second account (55% cashback on itself).
+    payouts: db.getReferralPayouts(user.email, 25).map((r) => ({ ...r, shared_ip: db.sharedIps(user.email, r.referred_email).length > 0 })),
     paid_list: db.getReferralPaidList(user.email, 10),
     payout_settings: db.getPayoutSettings(user.email), // full account, admin only
   };
