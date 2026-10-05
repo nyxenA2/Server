@@ -223,17 +223,11 @@ router.post('/api/verify-email', codeLimiter, async (req, res) => {
   // Referral sapphires require the REFERRED account to verify a real,
   // reachable email — not just register with an HWID (a plain, admin-
   // writable registry value, trivially spoofed to mint unlimited "new
-  // machines"). REFERRAL_CAP bounds the payout even if someone automates
-  // real inboxes (disposable-mail services etc.) past that friction.
-  const REFERRAL_CAP = 50;
-  const REFERRAL_BONUS = 100; // mirrors ReferralBonusModal in the launcher's ProfilePage.tsx
+  // machines"). No cap on purpose (owner's call, 2026-10-05).
+  const REFERRAL_BONUS = 65; // mirrors ReferralBonusModal in the launcher
   if (wasFirstVerification && user.referred_by) {
     const referrer = db.getUserByReferralCode(user.referred_by);
-    // Promoters don't get this flat bonus — they earn a purchase commission
-    // instead (activate-key below), tracked in referral_payouts.
-    if (referrer && !referrer.is_promoter && db.countReferralUsers(user.referred_by) <= REFERRAL_CAP) {
-      db.addSapphires(referrer.email, REFERRAL_BONUS);
-    }
+    if (referrer) db.addSapphires(referrer.email, REFERRAL_BONUS);
     // Welcome bonus for the account that entered the code — the sign-up
     // screen promises 25 sapphires for having a referral code, paid out on
     // the same "verified a real email" gate as the referrer's own cut.

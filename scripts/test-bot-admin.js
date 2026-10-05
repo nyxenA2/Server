@@ -38,11 +38,11 @@ const call = (p, body, secret = env.BOT_ADMIN_SECRET) => fetch(BASE + p, {
   const server = spawn(process.execPath, ['server.js'], { cwd: path.join(__dirname, '..'), env, stdio: 'ignore' });
   try {
     for (let i = 0; i < 50; i++) {
-      try { await fetch(BASE + '/promoters'); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
+      try { await fetch(BASE + '/earners'); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
     }
     const email = 'victim@test.io';
 
-    assert.equal((await call('/promoters', null, 'wrong')).status, 403, 'wrong secret must be rejected');
+    assert.equal((await call('/earners', null, 'wrong')).status, 403, 'wrong secret must be rejected');
 
     let r = await call(`/user?email=${email}`);
     assert.equal(r.data.activations, 3);
@@ -63,16 +63,10 @@ const call = (p, body, secret = env.BOT_ADMIN_SECRET) => fetch(BASE + p, {
       headers: { 'x-discord-bot-secret': env.DISCORD_BOT_SECRET },
     }).then(async (x) => ({ status: x.status, data: await x.json() }));
     r = await refs('111');
-    assert.equal(r.data.is_promoter, false);
     assert.deepEqual(r.data.referred.map((u) => u.email_masked), ['fri***@test.io'], 'referrer sees masked invitees');
+    assert.deepEqual(r.data.payouts, [], 'and the payout ledger, for everyone');
     assert.equal((await refs('999')).status, 404, 'unlinked discord id');
-
-    r = await call('/user/promoter', { email, value: true });
-    const ledger = await refs('111');
-    assert.equal(ledger.data.is_promoter, true);
-    assert.deepEqual(ledger.data.payouts, [], 'promoter gets the payout ledger instead');
-    assert.equal(r.data.is_promoter, true);
-    assert.equal((await call('/promoters')).data.promoters.length, 1);
+    assert.deepEqual((await call('/earners')).data.earners, [], 'nobody has commission yet');
 
     r = await call('/promo', { reward: 'sapphires', amount: 100 });
     assert.match(r.data.key.code, /^NOVA-[0-9A-F]{12}$/);

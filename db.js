@@ -281,10 +281,8 @@ function resetAllActivationCycles() {
   return count;
 }
 
-// "История приглашений" for a regular (non-promoter) referrer — who they
-// referred and whether that account has verified (the point where the
-// referrer's flat 100-sapphire bonus fired). No money figures in here, unlike
-// referral_payouts — regular referrers don't earn a purchase commission.
+// "История приглашений" — who a referrer invited and whether that account has
+// verified (the point where the referrer's flat sapphire bonus fired).
 function getReferredUsers(referralCode) {
   if (!referralCode) return [];
   const out = [];
@@ -452,11 +450,11 @@ function getTopGames(limit = 5) {
 }
 
 const stmtInsertReferralPayout = db.prepare(`
-  INSERT INTO referral_payouts (referrer_email, referred_email, sapphires, commission, key_code, created_at)
-  VALUES (@referrer_email, @referred_email, @sapphires, @commission, @key_code, @created_at)
+  INSERT INTO referral_payouts (referrer_email, referred_email, sapphires, commission, key_code, item, created_at)
+  VALUES (@referrer_email, @referred_email, @sapphires, @commission, @key_code, @item, @created_at)
 `);
 const stmtGetReferralPayouts = db.prepare(`
-  SELECT referred_email, sapphires, commission, key_code, created_at
+  SELECT referred_email, sapphires, commission, key_code, item, created_at
   FROM referral_payouts WHERE referrer_email = ? ORDER BY created_at DESC LIMIT ?
 `);
 const stmtSumReferralCommission = db.prepare(`
@@ -472,7 +470,7 @@ function getReferralEarnings(referrerEmail) {
 
 // `payout`, when present, logs the referrer's ruble cut in the same
 // transaction as the redemption — see the referral_payouts comment above.
-// Rubles are paid out by hand on the promoter's payout day, so nothing is
+// Rubles are paid out by hand on the referrer's payout day, so nothing is
 // credited to the sapphire balance here.
 const activateKeyTx = db.transaction((userObj, keyObj, payout) => {
   const savedUser = saveUser(userObj);
@@ -484,6 +482,7 @@ const activateKeyTx = db.transaction((userObj, keyObj, payout) => {
       sapphires: payout.sapphires,
       commission: payout.commission,
       key_code: payout.key_code ?? null,
+      item: payout.item ?? null,
       created_at: Date.now(),
     });
   }

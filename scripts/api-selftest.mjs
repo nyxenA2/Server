@@ -115,7 +115,7 @@ try {
   assert.ok(Bt); ok('register B with A\'s code');
   await call('POST', '/api/send-verify-email', { token: Bt });
   await call('POST', '/api/verify-email', { token: Bt, body: { code: (await codeFrom(/\[VERIFY CODE\] apitest-b@selftest\.local → (\d{6})/g))[1] } });
-  assert.equal((await call('GET', '/api/user-status', { token: A })).body.sapphires, 100); ok('referrer got 100 sapphires');
+  assert.equal((await call('GET', '/api/user-status', { token: A })).body.sapphires, 65); ok('referrer got 65 sapphires');
   assert.equal((await call('GET', '/api/user-status', { token: Bt })).body.sapphires, 25); ok('new account got 25 sapphires');
   const hist = (await call('GET', '/api/referral-history', { token: A })).body.items;
   assert.equal(hist.length, 1); assert.ok(hist[0].verified); ok('referral history');
@@ -142,7 +142,7 @@ try {
   const act = await call('POST', '/api/activate-key', { token: A, body: { key_code: 'vipkey' } });
   assert.equal(act.body.tier, 'VIP'); ok('activate tier key (case-insensitive)');
   assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'VIPKEY' } })).status, 400); ok('key is single-use');
-  assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'SAP500' } })).body.sapphires, 600); ok('sapphire key adds sapphires');
+  assert.equal((await call('POST', '/api/activate-key', { token: A, body: { key_code: 'SAP500' } })).body.sapphires, 565); ok('sapphire key adds sapphires');
   assert.ok((await call('GET', '/api/admin/keys', { headers: ADMIN })).body.keys.some((k) => k.code === 'VIPKEY' && k.used)); ok('key list shows it used');
 
   section('catalog and rentals');
@@ -167,7 +167,7 @@ try {
   assert.equal((await call('POST', '/api/rent-game', { token: A, body: { section: 'nope', days: 14, game_id: adultId } })).status, 400); ok('rent: bad section');
   assert.equal((await call('POST', '/api/rent-game', { token: A, body: { section: 'adult', days: 14, game_id: 'does-not-exist' } })).status, 400); ok('rent: game must be in the section');
   const rent = await call('POST', '/api/rent-game', { token: A, body: { section: 'adult', days: 14, game_id: adultId } });
-  assert.equal(rent.body.sapphires, 521); ok('rent a game for 79 sapphires');
+  assert.equal(rent.body.sapphires, 486); ok('rent a game for 79 sapphires');
   assert.ok((await call('GET', '/api/rentals', { token: A })).body.rentals.some((r) => r.game_id === adultId)); ok('rental is listed');
   assert.equal((await call('POST', '/api/rent-game', { token: free, body: { section: 'adult', days: 14, game_id: adultId } })).status, 403); ok('rent needs a verified e-mail');
 
@@ -196,9 +196,7 @@ try {
   assert.ok(d1.awarded > 0 && !d1.alreadyClaimed); assert.equal((await call('POST', '/api/claim-daily', { token: A })).body.alreadyClaimed, true); ok('daily claim is once a day');
   assert.equal((await call('POST', '/api/sync-library', { token: A, body: { game_ids: [gid, '999999999'] } })).body.synced, 1); ok('library sync drops unknown ids');
 
-  section('promoter payouts');
-  assert.equal((await call('GET', '/api/payout-settings', { token: A })).status, 403); ok('payout settings are promoter-only');
-  assert.equal((await call('POST', '/api/admin/set-promoter', { headers: ADMIN, body: { email: 'apitest-a@selftest.local', is_promoter: true } })).body.is_promoter, true);
+  section('referral payouts');
   assert.equal((await call('GET', '/api/payout-settings', { token: A })).body.settings, null); ok('no settings yet');
   assert.equal((await call('POST', '/api/payout-settings', { token: A, body: { bank: 'tinkoff', account: '123', payout_day: 5 } })).status, 400); ok('bad account number');
   const ps = await call('POST', '/api/payout-settings', { token: A, body: { bank: 'tinkoff', account: '+79991234567', payout_day: 5 } });
@@ -208,6 +206,10 @@ try {
   assert.equal((await call('POST', '/api/activate-key', { token: B2, body: { key_code: 'PAID250' } })).status, 200);
   const led = (await call('GET', '/api/referral-ledger', { token: A })).body;
   assert.equal(led.items.length, 1); assert.equal(led.total_earned, 137); assert.match(led.items[0].email_masked, /\*\*\*/); ok('55% commission on a paid pack, e-mail masked');
+  assert.equal(led.items[0].item, 'sapphires:250'); ok('ledger says what was bought');
+  await call('POST', '/api/admin/add-key', { headers: ADMIN, body: { code: 'COMP100', type: 'sapphires', cycles: 100, source: 'admin' } });
+  await call('POST', '/api/activate-key', { token: B2, body: { key_code: 'COMP100' } });
+  assert.equal((await call('GET', '/api/referral-ledger', { token: A })).body.total_earned, 137); ok('comp keys pay no commission');
 
   // ───────────────────────────────────────────────────────────────── Discord bot
   section('discord bot');
@@ -220,7 +222,7 @@ try {
   assert.equal((await call('POST', '/api/discord/link-confirm', { headers: DISCORD, body: { discord_id: '123456', code: lcode } })).body.tier, 'VIP'); ok('link confirmed');
   assert.equal((await call('GET', '/api/discord/whoami?discord_id=123456', { headers: DISCORD })).body.login_email, 'apitest-a@selftest.local'); ok('whoami');
   assert.equal((await call('GET', '/api/user-status', { token: A })).body.discord.id, '123456'); ok('status shows the link');
-  assert.equal((await call('GET', '/api/discord/referrals?discord_id=123456', { headers: DISCORD })).body.is_promoter, true); ok('referrals view');
+  assert.equal((await call('GET', '/api/discord/referrals?discord_id=123456', { headers: DISCORD })).body.total_earned, 137); ok('referrals view');
   await call('POST', '/api/discord/unlink', { headers: DISCORD, body: { discord_id: '123456' } });
   assert.equal((await call('GET', '/api/discord/whoami?discord_id=123456', { headers: DISCORD })).status, 404); ok('unlink');
 
@@ -228,8 +230,8 @@ try {
   assert.equal((await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local')).status, 403); ok('panel needs its own secret');
   assert.equal((await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local', { headers: DISCORD })).status, 403); ok('the bot read-only secret is not enough');
   const card = (await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local', { headers: BOT })).body;
-  assert.equal(card.rentals, 1); assert.ok(card.promoter_earned === 0 || card.promoter_earned > 0); ok('user card');
-  assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 10 } })).body.sapphires, 531 + 0 + d1.awarded); ok('grant sapphires');
+  assert.equal(card.rentals, 1); assert.equal(card.referral_earned, 137); ok('user card');
+  assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 10 } })).body.sapphires, 496 + 0 + d1.awarded); ok('grant sapphires');
   assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 0 } })).status, 400);
   assert.equal((await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-b@selftest.local', tier: 'PRO', days: 30 } })).body.tier, 'PRO'); ok('set tier');
   assert.equal((await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-b@selftest.local', tier: 'GOLD', days: 30 } })).status, 400);
@@ -237,7 +239,7 @@ try {
   const promo = (await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 50 } })).body.key;
   assert.match(promo.code, /^NOVA-[0-9A-F]{12}$/); assert.equal(promo.source, 'admin'); ok('promo code');
   assert.equal((await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 0 } })).status, 400);
-  assert.ok((await call('GET', '/api/bot-admin/promoters', { headers: BOT })).body.promoters.some((p) => p.email === 'apitest-a@selftest.local')); ok('promoters list');
+  assert.deepEqual((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners.map((p) => p.email), ['apitest-a@selftest.local']); ok('earners list');
   assert.equal((await call('GET', '/api/bot-admin/payouts?email=apitest-a@selftest.local', { headers: BOT })).body.payout_settings.account, '+79991234567'); ok('admin sees the full payout account');
   assert.ok((await call('POST', '/api/bot-admin/games/reload', { headers: BOT })).body.counts.standard > 10); ok('reload games');
   assert.equal((await call('POST', '/api/bot-admin/announce', { headers: BOT, body: { title: 'Hello from the selftest', body: 'x' } })).body.kind, 'post'); ok('announce');

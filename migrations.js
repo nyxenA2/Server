@@ -24,4 +24,9 @@ module.exports = [
       if (legacy) store.replaceAll(db, legacy);
     },
   },
+  {
+    // What a referral commission was paid for, now that tiers pay one too.
+    name: 'referral_payouts.item',
+    up: (db) => db.exec('ALTER TABLE referral_payouts ADD COLUMN item TEXT'),
+  },
 ];

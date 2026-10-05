@@ -75,6 +75,7 @@ async function ggselKeyFromUniqueCode(code) {
     reward_type: null,
     tier: reward.tier ? String(reward.tier).toUpperCase() : null,
     cycles: (reward.cycles || 1) * qty,
+    rub: (reward.rub || 0) * qty, // lot price from GGSEL_GOODS, the base of the referral commission
     used: false, used_by: [],
     source: 'ggsel',
   };
@@ -171,33 +172,30 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
   key.used_by = [...(key.used_by ?? []), user.email];
   if (key.type !== 'multi_use') key.used = true;
 
-  // Referral commission: redeeming an actually-paid sapphire promo code (the
-  // 100/250/500 packs sold on FunPay — key.source === 'funpay', the default)
-  // while `referred_by` is set AND the referrer is a promoter (admin-flagged,
-  // see /api/admin/set-promoter) pays the referrer 55% of the code's price
-  // in RUBLES (a sapphire pack costs 1 ruble per sapphire, so price = amount)
-  // — paid out manually on the promoter's chosen payout day
-  // (/api/payout-settings), this just accrues the ledger row. A regular (non-promoter)
-  // referrer earns no commission here — they got their flat 100-sapphire cut
-  // already, on the referral's email verification. A comp/goodwill sapphire
-  // key (source: 'admin') never triggers this either way — no real purchase
-  // happened, so there's nothing to pay a cut of. Recorded in
-  // referral_payouts so it shows up in that promoter's payout ledger.
+  // Referral commission: any paid purchase (a GGsel lot or a legacy FunPay
+  // sapphire pack) by an account with `referred_by` set pays its referrer 55%
+  // of the price in RUBLES, paid out by hand on the referrer's payout day
+  // (/api/payout-settings); this only adds the ledger row. GGsel keys carry
+  // their lot price (`rub`, from GGSEL_GOODS); a FunPay sapphire pack costs
+  // 1 ruble per sapphire. Comp keys (source 'admin') never pay: no real
+  // purchase happened.
   const REFERRAL_COMMISSION_RATE = 0.55;
+  const paidRub = key.source === 'ggsel' ? (key.rub || 0)
+    : key.source === 'funpay' && reward === 'sapphires' ? (key.cycles || 0) : 0;
   let payout = null;
-  if (reward === 'sapphires' && (key.source === 'funpay' || key.source === 'ggsel') && user.referred_by) {
+  if (paidRub > 0 && user.referred_by) {
     const referrer = db.getUserByReferralCode(user.referred_by);
-    if (referrer && referrer.is_promoter && referrer.email !== user.email) {
-      const commission = Math.floor((key.cycles || 0) * REFERRAL_COMMISSION_RATE);
-      if (commission > 0) {
-        payout = {
-          referrer_email: referrer.email,
-          referred_email: user.email,
-          sapphires: key.cycles || 0,
-          commission,
-          key_code: key.code,
-        };
-      }
+    const commission = Math.floor(paidRub * REFERRAL_COMMISSION_RATE);
+    if (referrer && referrer.email !== user.email && commission > 0) {
+      payout = {
+        referrer_email: referrer.email,
+        referred_email: user.email,
+        sapphires: reward === 'sapphires' ? (key.cycles || 0) : 0,
+        commission,
+        key_code: key.code,
+        // What was bought, formatted by the launcher: 'sapphires:<n>' or 'tier:<TIER>:<days>'.
+        item: reward === 'sapphires' ? `sapphires:${key.cycles || 0}` : `tier:${key.tier}:${(key.cycles || 0) * 3}`,
+      };
     }
   }
 

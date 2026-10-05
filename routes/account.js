@@ -27,7 +27,7 @@ router.get('/api/user-status', (req, res) => {
     tier_expiry:      user.exp_date ? new Date(user.exp_date).toISOString() : null,
     referral_code:    user.referral_code ?? null,
     referral_used_by: db.countReferralUsers(user.referral_code),
-    is_promoter:      !!user.is_promoter,
+    is_promoter:      true, // launchers <= 0.1.41 show the payout ledger only when this is set
     email_verified:   user.email_verified === 1,
     contact_email:    user.contact_email ?? null,
     login_email:      user.email,

@@ -35,7 +35,7 @@ function botAdminCard(user) {
     hwid_bound:      !String(user.hwid).startsWith('unbound:'),
     discord_id:      db.getDiscordLinkByEmail(user.email)?.discord_id ?? null,
     rentals:         db.getActiveRentals(user.email).length,
-    promoter_earned: user.is_promoter ? db.getReferralEarnings(user.email) : null,
+    referral_earned: db.getReferralEarnings(user.email),
   };
 }
 
@@ -88,12 +88,6 @@ router.post('/api/bot-admin/user/tier', (req, res) => {
   res.json(botAdminCard(db.saveUser({ ...user, tier, exp_date })));
 });
 
-router.post('/api/bot-admin/user/promoter', (req, res) => {
-  const user = botAdminUser(req, res);
-  if (!user) return;
-  res.json(botAdminCard(db.saveUser({ ...user, is_promoter: req.body.value ? 1 : 0 })));
-});
-
 router.post('/api/bot-admin/user/delete', (req, res) => {
   const user = botAdminUser(req, res);
   if (!user) return;
@@ -107,7 +101,7 @@ router.post('/api/bot-admin/user/delete', (req, res) => {
 });
 
 // Promo code with a random, unguessable code. Sapphire keys made here are
-// source 'admin' (comp), so they never pay a promoter commission.
+// source 'admin' (comp), so they never pay a referral commission.
 router.post('/api/bot-admin/promo', (req, res) => {
   const { reward, tier, amount, multi } = req.body || {};
   const n = Number(amount);
@@ -137,14 +131,15 @@ router.post('/api/bot-admin/promo', (req, res) => {
   res.json({ success: true, key: keyObj });
 });
 
-router.get('/api/bot-admin/promoters', (_req, res) => {
-  const promoters = db.getAllUsers().filter((u) => u.is_promoter).map((u) => ({
+// Everyone with referral commission to pay out, biggest first.
+router.get('/api/bot-admin/earners', (_req, res) => {
+  const earners = db.getAllUsers().filter((u) => u.referral_code).map((u) => ({
     email: u.email,
-    referral_code: u.referral_code ?? null,
+    referral_code: u.referral_code,
     referred: db.countReferralUsers(u.referral_code),
     earned: db.getReferralEarnings(u.email),
-  }));
-  res.json({ promoters });
+  })).filter((u) => u.earned > 0).sort((a, b) => b.earned - a.earned);
+  res.json({ earners });
 });
 
 router.get('/api/bot-admin/payouts', (req, res) => {

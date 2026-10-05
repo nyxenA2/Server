@@ -75,32 +75,27 @@ router.get('/api/discord/whoami', discordBotLimiter, (req, res) => {
   res.json(discordAccountPayload(user));
 });
 
-// User panel "Рефералы": the linked account's own referral history, or its
-// payout ledger for a promoter — same data as /api/referral-history and
-// /api/referral-ledger in the launcher, keyed by the linked Discord id.
+// User panel "Рефералы": the linked account's invites and payout ledger —
+// same data as /api/referral-history and /api/referral-ledger in the
+// launcher, keyed by the linked Discord id.
 router.get('/api/discord/referrals', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const email = db.getEmailByDiscordId(String(req.query.discord_id || ''));
   const user = email && db.getUserByAnyEmail(email);
   if (!user) return res.status(404).json({ error: 'Not linked' });
-  const base = { is_promoter: !!user.is_promoter, referral_code: user.referral_code ?? null };
-  if (user.is_promoter) {
-    return res.json({
-      ...base,
-      total_earned: db.getReferralEarnings(user.email),
-      payouts: db.getReferralPayouts(user.email, 25).map((r) => ({
-        email_masked: maskEmail(r.referred_email),
-        sapphires: r.sapphires,
-        commission: r.commission,
-        created_at: new Date(r.created_at).toISOString(),
-      })),
-    });
-  }
   res.json({
-    ...base,
+    referral_code: user.referral_code ?? null,
     referred: db.getReferredUsers(user.referral_code).map((u) => ({
       email_masked: maskEmail(u.email),
       verified: u.email_verified,
+    })),
+    total_earned: db.getReferralEarnings(user.email),
+    payouts: db.getReferralPayouts(user.email, 25).map((r) => ({
+      email_masked: maskEmail(r.referred_email),
+      sapphires: r.sapphires,
+      item: r.item ?? `sapphires:${r.sapphires}`,
+      commission: r.commission,
+      created_at: new Date(r.created_at).toISOString(),
     })),
   });
 });

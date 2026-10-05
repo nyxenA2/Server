@@ -63,10 +63,6 @@ router.post('/api/admin/revoke-user', adminLimiter, (req, res) => {
   res.json({ success: true });
 });
 
-// Flips an account between a regular referrer (flat 100-sapphire signup
-// bonus, no purchase commission) and a promoter (55% ruble purchase commission,
-// paid out manually — no auto sapphires). Manual-only by design: promoters
-// are hand-picked affiliates, not something a user opts into themselves.
 // Instant reset of every user's activation quota for the current 3-day
 // cycle — the same thing that happens per-user automatically once their
 // CYCLE_TIME elapses, just triggered for everyone right now instead of
@@ -76,17 +72,6 @@ router.post('/api/admin/reset-activations', adminLimiter, (req, res) => {
   const count = db.resetAllActivationCycles();
   console.log(`[ADMIN] activation cycles reset for ${count} users`);
   res.json({ success: true, count });
-});
-
-router.post('/api/admin/set-promoter', adminLimiter, (req, res) => {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
-  const { email, is_promoter } = req.body;
-  if (!email) return res.status(400).json({ error: 'Missing email' });
-  const user = db.getUserByEmail(normEmail(email));
-  if (!user) return res.status(404).json({ error: 'User not found' });
-  db.saveUser({ ...user, is_promoter: is_promoter ? 1 : 0 });
-  console.log(`[ADMIN] ${user.email} is_promoter → ${!!is_promoter}`);
-  res.json({ success: true, email: user.email, is_promoter: !!is_promoter });
 });
 
 // Re-reads games.js (and rebuilds catalog.DEPOT_OWNER/KNOWN_APP_IDS/etc from it) into

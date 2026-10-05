@@ -1,5 +1,5 @@
 'use strict';
-// Referral codes/history and promoter payout settings.
+// Referral codes/history, payout ledger and payout settings.
 const express = require('express');
 const db = require('../db');
 const { maskEmail } = require('../lib/util');
@@ -28,27 +28,25 @@ router.post('/api/create-referral', authLimiter, (req, res) => {
   res.json({ code: trimmed });
 });
 
-// Payout ledger — promoters only. Every sapphire promo code (100/250/500) a
-// referred account redeemed, with the 55% ruble commission this account earned
-// from it (paid out manually at month's end — this is just the running
+// Payout ledger. Every paid purchase (tier lot or sapphire pack) a referred
+// account redeemed, with the 55% ruble commission this account earned from it (paid out manually at month's end — this is just the running
 // tally). The referred account's email is half-masked — this is someone
 // else's account being surfaced to a third party.
 router.get('/api/referral-ledger', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
-  if (!user.is_promoter) return res.status(403).json({ error: 'Not a promoter account' });
   const items = db.getReferralPayouts(user.email).map((r) => ({
     email_masked: maskEmail(r.referred_email),
     sapphires: r.sapphires,
+    item: r.item ?? `sapphires:${r.sapphires}`, // rows before 2026-10-05 were sapphire packs only
     commission: r.commission,
     created_at: new Date(r.created_at).toISOString(),
   }));
   res.json({ items, total_earned: db.getReferralEarnings(user.email) });
 });
 
-// "История приглашений" — regular (non-promoter) referrers. Who they
-// referred and whether that account verified yet (the point their flat
-// 100-sapphire bonus paid out) — no money figures, unlike the ledger above.
+// "История приглашений": who this account referred and whether that account
+// verified yet (the point the flat sapphire bonus paid out).
 router.get('/api/referral-history', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
@@ -59,7 +57,7 @@ router.get('/api/referral-history', (req, res) => {
   res.json({ items });
 });
 
-// Promoter payout details: bank, phone or card, and the day of the month the
+// Referrer payout details: bank, phone or card, and the day of the month the
 // ruble commission is paid. The day may change once per 90 days (the first
 // pick is free). The account number goes back masked; only the admin bot
 // (/api/bot-admin/payouts) sees it in full, to actually send the money.
@@ -97,7 +95,6 @@ function payoutSettingsView(s) {
 router.get('/api/payout-settings', (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  if (!user.is_promoter) return res.status(403).json({ error: 'Not a promoter account' });
   res.json({ settings: payoutSettingsView(db.getPayoutSettings(user.email)) });
 });
 
@@ -106,7 +103,6 @@ router.get('/api/payout-settings', (req, res) => {
 router.post('/api/payout-settings', profileLimiter, (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  if (!user.is_promoter) return res.status(403).json({ error: 'Not a promoter account' });
   const prev = db.getPayoutSettings(user.email);
   const bank = String(req.body?.bank ?? '');
   if (!PAYOUT_BANKS.has(bank)) return res.status(400).json({ error: 'Выбери банк' });

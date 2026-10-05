@@ -74,7 +74,7 @@ const LOTS = [
     const offerId = id || (j && j.data && j.data.id);
     console.log(fields.title_ru, '→', s, offerId, s >= 300 ? JSON.stringify(j).slice(0, 400) : j.data.status);
     if (!offerId || s >= 300) continue;
-    goods[offerId] = reward;
+    goods[offerId] = { ...reward, rub: fields.price }; // rub: base of the 55% referral commission
     // Delivered text for autoselling — not a secret, the unique code is what
     // gets redeemed. GGsel forbids autoselling with unlimited stock, so stock is
     // STOCK numbered copies of the instructions.
