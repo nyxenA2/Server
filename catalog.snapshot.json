@@ -233,5 +233,12 @@
   {"id":"2373990","name":"Solo Leveling: ARISE OVERDRIVE","category":"exclusive","online":true,"depots":[{"id":"2373991","manifest":"1716494686405814927"}]},
   {"id":"2369390","name":"Far Cry® 6","category":"exclusive","online":true,"depots":[{"id":"1716751","manifest":"768541678728958832"},{"id":"2369391","manifest":"5783041166523199015"},{"id":"2369392","manifest":"8390405336387105870"},{"id":"2432590","manifest":"7910386811588276346"}]},
   {"id":"1627720","name":"Lies of P","category":"exclusive","online":false,"depots":[{"id":"1627721","manifest":"2432660753175592861"},{"id":"1627722","manifest":"959564121581773315"},{"id":"1938421","manifest":"3546175310487101172"},{"id":"1938422","manifest":"5377334227263562822"},{"id":"1938423","manifest":"1904840400598274064"},{"id":"1938424","manifest":"7265438420520470710"}]},
-  {"id":"2878980","name":"NBA 2K25","category":"exclusive","online":false,"depots":[{"id":"2878981","manifest":"2009120231322524003"},{"id":"3107390","manifest":"5851584071712106802"}]}
+  {"id":"2878980","name":"NBA 2K25","category":"exclusive","online":false,"depots":[{"id":"2878981","manifest":"2009120231322524003"},{"id":"3107390","manifest":"5851584071712106802"}]},
+  {"id":"2914470","name":"Armored Suit Solgante","category":"standard","online":false,"depots":[{"id":"2914471","manifest":"7224212694000259273"},{"id":"2914472","manifest":"34855007651311245"}]},
+  {"id":"2915460","name":"OneShot: World Machine Edition","category":"standard","online":false,"depots":[{"id":"2915461","manifest":"888638496164293001"}]},
+  {"id":"2913660","name":"Lower? Higher!","category":"standard","online":false,"depots":[{"id":"2913661","manifest":"3668073280951804030"}]},
+  {"id":"2918410","name":"Tower of Mask","category":"standard","online":false,"depots":[{"id":"2918411","manifest":"5381680575875137586"}]},
+  {"id":"2913040","name":"Back","category":"standard","online":false,"depots":[{"id":"2913041","manifest":"738872443544370616"},{"id":"2913042","manifest":"1137915490670272787"},{"id":"2913043","manifest":"2805545767049226913"}]},
+  {"id":"1249780","name":"Iron Disco","category":"adult","online":false,"depots":[{"id":"1249781","manifest":"5428317920372978173"},{"id":"1660760","manifest":"3962194987318580050"}]},
+  {"id":"879510","name":"Lucy Got Problems","category":"adult","online":false,"depots":[{"id":"879511","manifest":"8601435930082527378"},{"id":"956490","manifest":"5462405667196405652"},{"id":"1436850","manifest":"2148812591333430329"}]}
 ]}
