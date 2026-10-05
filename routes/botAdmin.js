@@ -9,6 +9,7 @@ const { ROOT } = require('../lib/config');
 const { normEmail, isBotAdmin, discordAccountPayload } = require('../lib/auth');
 const { botAdminLimiter } = require('../lib/limiters');
 const { reloadGamesNow } = require('../lib/catalog');
+const { notifyPayoutSent } = require('../lib/discordEvents');
 
 const router = express.Router();
 
@@ -36,6 +37,7 @@ function botAdminCard(user) {
     discord_id:      db.getDiscordLinkByEmail(user.email)?.discord_id ?? null,
     rentals:         db.getActiveRentals(user.email).length,
     referral_earned: db.getReferralEarnings(user.email),
+    referral_balance: db.getReferralEarnings(user.email) - db.getReferralPaid(user.email),
   };
 }
 
@@ -131,26 +133,49 @@ router.post('/api/bot-admin/promo', (req, res) => {
   res.json({ success: true, key: keyObj });
 });
 
-// Everyone with referral commission to pay out, biggest first.
+// Everyone with unpaid referral commission, biggest balance first.
 router.get('/api/bot-admin/earners', (_req, res) => {
   const earners = db.getAllUsers().filter((u) => u.referral_code).map((u) => ({
     email: u.email,
     referral_code: u.referral_code,
     referred: db.countReferralUsers(u.referral_code),
     earned: db.getReferralEarnings(u.email),
-  })).filter((u) => u.earned > 0).sort((a, b) => b.earned - a.earned);
+    balance: db.getReferralEarnings(u.email) - db.getReferralPaid(u.email),
+  })).filter((u) => u.balance > 0).sort((a, b) => b.balance - a.balance);
   res.json({ earners });
 });
 
+function payoutsView(user) {
+  const total = db.getReferralEarnings(user.email);
+  const paid = db.getReferralPaid(user.email);
+  return {
+    email: user.email,
+    total,
+    paid,
+    balance: total - paid,
+    payouts: db.getReferralPayouts(user.email, 25),
+    paid_list: db.getReferralPaidList(user.email, 10),
+    payout_settings: db.getPayoutSettings(user.email), // full account, admin only
+  };
+}
+
 router.get('/api/bot-admin/payouts', (req, res) => {
   const user = botAdminUser(req, res);
+  if (user) res.json(payoutsView(user));
+});
+
+// The admin sent `amount` rubles: logged, taken off the balance, and the
+// user's cabinet hears about it.
+router.post('/api/bot-admin/payouts/mark', (req, res) => {
+  const user = botAdminUser(req, res);
   if (!user) return;
-  res.json({
-    email: user.email,
-    total: db.getReferralEarnings(user.email),
-    payouts: db.getReferralPayouts(user.email, 25),
-    payout_settings: db.getPayoutSettings(user.email), // full account, admin only
-  });
+  const amount = Number(req.body.amount);
+  const balance = db.getReferralEarnings(user.email) - db.getReferralPaid(user.email);
+  if (!Number.isInteger(amount) || amount < 1 || amount > balance)
+    return res.status(400).json({ error: `Сумма — целое число от 1 до ${balance}` });
+  const id = db.addReferralPaid(user.email, amount, req.get('x-bot-admin-actor') || null);
+  notifyPayoutSent(user.email, id, amount);
+  res.json(payoutsView(user));
 });
 
 router.post('/api/bot-admin/games/reload', (_req, res) => {

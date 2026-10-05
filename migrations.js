@@ -29,4 +29,40 @@ module.exports = [
     name: 'referral_payouts.item',
     up: (db) => db.exec('ALTER TABLE referral_payouts ADD COLUMN item TEXT'),
   },
+  {
+    // Discord personal cabinets (a private thread per Discord user), the event
+    // queue the bot polls to post into them, paid-out referral money, and the
+    // last self-service hardware reset.
+    name: 'discord-cabinets',
+    up: (db) => db.exec(`
+      CREATE TABLE discord_cabinets (
+        discord_id      TEXT PRIMARY KEY,
+        thread_id       TEXT NOT NULL,
+        card_message_id TEXT
+      );
+      CREATE TABLE discord_events (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        email      TEXT NOT NULL,
+        kind       TEXT NOT NULL,
+        ref        TEXT NOT NULL,
+        payload    TEXT,
+        created_at INTEGER NOT NULL,
+        delivered  INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (email, kind, ref)
+      );
+      CREATE INDEX idx_discord_events_pending ON discord_events (delivered, created_at);
+      CREATE TABLE referral_paid (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        referrer_email TEXT NOT NULL,
+        amount         INTEGER NOT NULL,
+        paid_by        TEXT,
+        created_at     INTEGER NOT NULL
+      );
+      CREATE INDEX idx_referral_paid_referrer ON referral_paid (referrer_email, created_at DESC);
+      CREATE TABLE hwid_resets (
+        email TEXT PRIMARY KEY,
+        at    INTEGER NOT NULL
+      );
+    `),
+  },
 ];

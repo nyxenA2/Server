@@ -42,7 +42,9 @@ router.get('/api/referral-ledger', (req, res) => {
     commission: r.commission,
     created_at: new Date(r.created_at).toISOString(),
   }));
-  res.json({ items, total_earned: db.getReferralEarnings(user.email) });
+  const total_earned = db.getReferralEarnings(user.email);
+  const total_paid = db.getReferralPaid(user.email);
+  res.json({ items, total_earned, total_paid, balance: total_earned - total_paid });
 });
 
 // "История приглашений": who this account referred and whether that account

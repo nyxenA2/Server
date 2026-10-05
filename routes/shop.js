@@ -7,6 +7,7 @@ const { CYCLE_TIME, TIER_RANK } = require('../lib/config');
 const { requireAuth } = require('../lib/auth');
 const { authLimiter } = require('../lib/limiters');
 const { catalog } = require('../lib/catalog');
+const { notifyReferralPurchase } = require('../lib/discordEvents');
 
 const router = express.Router();
 
@@ -200,6 +201,7 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
   }
 
   const saved = db.activateKeyTx(user, key, payout);
+  if (payout) notifyReferralPurchase(payout);
   console.log(`[KEY] Успешно для ${user.email}, tier=${user.tier}`);
   res.json({ message: 'Activated', tier: saved.tier, sapphires: saved.sapphires });
 });
