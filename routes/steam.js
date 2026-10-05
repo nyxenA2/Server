@@ -2,6 +2,7 @@
 // Steam description and cover-art helpers for the catalog.
 const express = require('express');
 const { catalog, cacheSteamDesc, steamDescCache, steamDescCacheFull } = require('../lib/catalog');
+const { artFile, KINDS } = require('../lib/art');
 
 const router = express.Router();
 
@@ -69,6 +70,19 @@ router.get('/api/steam-art/:appId', async (req, res) => {
   if (!url) return res.status(404).end();
   res.set('Cache-Control', 'public, max-age=86400');
   res.redirect(302, url);
+});
+
+// Cover art from our own cache (lib/art.js): /api/art/<appId>/poster (300x450,
+// launcher cards) or /header (460x215, website). Catalog ids only. The first
+// request for a game builds it (a second or two); after that it's a 10-30 KB
+// file the client caches for a month.
+router.get('/api/art/:appId/:kind', async (req, res) => {
+  res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  const { appId, kind } = req.params;
+  if (!KINDS[kind] || !catalog.KNOWN_APP_IDS.has(appId)) return res.status(404).end();
+  const file = await artFile(kind, appId);
+  if (!file) return res.status(404).end();
+  res.sendFile(file, { maxAge: 30 * 24 * 60 * 60 * 1000, headers: { 'Content-Type': 'image/webp' } });
 });
 
 module.exports = router;

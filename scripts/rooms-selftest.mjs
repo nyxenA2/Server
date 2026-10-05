@@ -55,6 +55,8 @@ try {
   await sleep(200);
 
   assert.equal((await call('POST', '/api/rooms', a, { appId: '999999999' })).status, 400); // not in catalog
+  const offline = (await call('GET', '/api/games-showcase', a)).body.find((g) => !g.online);
+  assert.equal((await call('POST', '/api/rooms', a, { appId: offline.id })).status, 400); // no online mode
   const created = await call('POST', '/api/rooms', a, { appId: '105600', name: 'test', max: 2 });
   assert.equal(created.status, 200, JSON.stringify(created.body));
   const id = created.body.room.id;

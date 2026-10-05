@@ -148,7 +148,7 @@ try {
   section('catalog and rentals');
   const games = (await call('GET', '/api/games')).body;
   assert.ok(Array.isArray(games) && games.length > 10 && games[0].id && games[0].depots); ok('/api/games');
-  assert.ok((await call('GET', '/api/games-showcase')).body.every((g) => Object.keys(g).sort().join() === 'category,id,name')); ok('showcase has no depots');
+  assert.ok((await call('GET', '/api/games-showcase')).body.every((g) => Object.keys(g).sort().join() === 'category,id,name,online')); ok('showcase has no depots, says which games are online');
   assert.ok(Array.isArray((await call('GET', '/api/mods')).body.mods)); ok('/api/mods');
   const slim = (await call('GET', '/api/games?slim=1')).body;
   assert.equal(slim.length, games.length); assert.ok(slim.every((g) => !('depots' in g))); ok('/api/games?slim=1 leaves depots out');
@@ -346,6 +346,7 @@ try {
   assert.equal((await call('GET', '/updater/windows-x86_64/x86_64/9.0.0')).status, 204); ok('updater: newer offered, same is 204');
   assert.ok((await call('GET', '/api/notifications')).body.some((x) => x.kind === 'update' && x.title === 'Nova Launcher v9.0.0')); ok('an update posts a notification');
   assert.equal((await call('GET', '/api/steam-desc/999')).body.description, null); ok('steam-desc: unknown id, no network');
+  assert.equal((await call('GET', '/api/art/999/poster')).status, 404); assert.equal((await call('GET', `/api/art/${games[0].id}/banner`)).status, 404); ok('art: catalog ids and known kinds only');
   assert.equal((await call('GET', '/plugins/list')).status, 404); ok('plugin routes are gone');
   const health = (await call('GET', '/api/health')).body;
   assert.equal(health.ok, true); assert.equal(typeof health.rooms, 'number'); assert.equal(typeof health.online, 'number'); ok('health: database, lobbies, online');

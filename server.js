@@ -68,7 +68,11 @@ const friends = require('./friends')(app, { db, requireAuth });
 db.setOnStatusChange((email) => friends.send(email, { type: 'status' }));
 db.setOnNotification(() => friends.sendAll({ type: 'notification' }));
 // P2P rooms + WebRTC signaling + TURN credentials (rides friends' SSE stream).
-const rooms = require('./rooms')(app, { requireAuth, isDiscordBot, db, friends, gameName: (id) => catalog.GAME_NAMES.get(String(id)) });
+const rooms = require('./rooms')(app, {
+  requireAuth, isDiscordBot, db, friends,
+  gameName: (id) => catalog.GAME_NAMES.get(String(id)),
+  isOnlineGame: (id) => catalog.ONLINE_IDS.has(String(id)),
+});
 
 // Deploy health check (scripts/deploy.mjs): the database answers, which build
 // runs (deploy-version.json, written by the deploy), and what a restart would

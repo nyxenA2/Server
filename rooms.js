@@ -15,7 +15,7 @@ const KINDS            = new Set(['offer', 'answer', 'ice', 'hello']); // hello:
 const MODES            = new Set(['off', 'net', 'game']);
 const TURN_TTL_S       = 3600;
 
-module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, friends, gameName }) {
+module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, friends, gameName, isOnlineGame }) {
   const { send, statusOf, avatarUrl, friendByHandle } = friends;
   const rooms = new Map(); // id -> { id, appId, name, host, max, members:Set<email>, slots:Map<email,1..16>, mode: 'off'|'net'|'game', createdAt }
   const roomOf = new Map(); // email -> roomId
@@ -75,6 +75,8 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     if (!user) return;
     const appId = String(req.body?.appId ?? '');
     if (!gameName(appId)) return res.status(400).json({ error: 'Неизвестная игра' });
+    // A lobby only makes sense for a game with an online mode.
+    if (!isOnlineGame(appId)) return res.status(400).json({ error: 'В этой игре нет сетевой игры' });
     if (!nickOf(user.email)) return res.status(400).json({ error: 'Сначала задай ник в профиле' });
     if (rooms.size >= MAX_ROOMS) return res.status(503).json({ error: 'Слишком много комнат' });
     const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 40) : `${nickOf(user.email)}`;
