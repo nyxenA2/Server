@@ -597,52 +597,7 @@ function getEmailByDiscordId(discordId) { return stmtGetDiscordLink.get(discordI
 function getDiscordLinkByEmail(email) { return stmtGetDiscordLinkByEmail.get(email) ?? null; }
 function deleteDiscordLink(discordId) { stmtDeleteDiscordLink.run(discordId); }
 
-// ─── Discord cabinets, their event queue, referral payouts made ─────────────
-const stmtGetCabinet = db.prepare('SELECT thread_id, card_message_id FROM discord_cabinets WHERE discord_id = ?');
-const stmtSetCabinet = db.prepare(`
-  INSERT INTO discord_cabinets (discord_id, thread_id, card_message_id) VALUES (@discord_id, @thread_id, @card_message_id)
-  ON CONFLICT(discord_id) DO UPDATE SET thread_id = excluded.thread_id, card_message_id = excluded.card_message_id
-`);
-function getCabinet(discordId) { return stmtGetCabinet.get(discordId) ?? null; }
-function setCabinet(discordId, threadId, cardMessageId) {
-  stmtSetCabinet.run({ discord_id: discordId, thread_id: threadId, card_message_id: cardMessageId ?? null });
-}
-
-// One row per (email, kind, ref). `rearm` (the card-refresh 'status' event)
-// turns a delivered row back into a pending one instead of skipping it, so
-// a burst of changes is one pending row; every other kind fires once per ref.
-const stmtEnqueueOnce = db.prepare(`
-  INSERT INTO discord_events (email, kind, ref, payload, created_at) VALUES (@email, @kind, @ref, @payload, @created_at)
-  ON CONFLICT(email, kind, ref) DO NOTHING
-`);
-const stmtEnqueueRearm = db.prepare(`
-  INSERT INTO discord_events (email, kind, ref, payload, created_at) VALUES (@email, @kind, @ref, @payload, @created_at)
-  ON CONFLICT(email, kind, ref) DO UPDATE SET delivered = 0, payload = excluded.payload,
-    created_at = CASE WHEN discord_events.delivered = 1 THEN excluded.created_at ELSE discord_events.created_at END
-`);
-// Pending events of accounts that have a cabinet, with where to post them.
-const stmtPendingEvents = db.prepare(`
-  SELECT e.id, e.kind, e.payload, l.discord_id, c.thread_id, c.card_message_id
-  FROM discord_events e
-  JOIN discord_links l ON l.email = e.email
-  JOIN discord_cabinets c ON c.discord_id = l.discord_id
-  WHERE e.delivered = 0 ORDER BY e.created_at LIMIT ?
-`);
-const stmtAckEvent = db.prepare('UPDATE discord_events SET delivered = 1 WHERE id = ?');
-const stmtPruneEvents = db.prepare('DELETE FROM discord_events WHERE created_at < ?');
-function enqueueDiscordEvent(email, kind, ref, payload, rearm = false) {
-  (rearm ? stmtEnqueueRearm : stmtEnqueueOnce).run({
-    email, kind, ref: String(ref), payload: payload == null ? null : JSON.stringify(payload), created_at: Date.now(),
-  });
-}
-function getPendingDiscordEvents(limit = 50) {
-  return stmtPendingEvents.all(limit).map((e) => ({ ...e, payload: e.payload ? JSON.parse(e.payload) : null }));
-}
-const ackDiscordEvents = db.transaction((ids) => { for (const id of ids) stmtAckEvent.run(id); });
-// A month is far past any 3-day tier warning window, so a pruned
-// 'tier_expiring' row can't fire again for the same expiry.
-function pruneDiscordEvents() { stmtPruneEvents.run(Date.now() - 30 * 24 * 60 * 60 * 1000); }
-
+// ─── Referral money paid out, self-service hardware resets ──────────────────
 const stmtAddReferralPaid = db.prepare(
   'INSERT INTO referral_paid (referrer_email, amount, paid_by, created_at) VALUES (?, ?, ?, ?)'
 );
@@ -812,7 +767,6 @@ module.exports = {
   getRental, getActiveRentals, rentGameTx,
   upsertLinkCode, getLinkCode, deleteLinkCode,
   upsertDiscordLink, getEmailByDiscordId, getDiscordLinkByEmail, deleteDiscordLink,
-  getCabinet, setCabinet, enqueueDiscordEvent, getPendingDiscordEvents, ackDiscordEvents, pruneDiscordEvents,
   addReferralPaid, getReferralPaid, getReferralPaidList, getHwidResetAt, setHwidResetAt,
   getFriendship, listFriendships, addFriendRequest, acceptFriendship, deleteFriendship,
   isBlocked, blockUser, unblockUser, listBlocked, getEmailByNickname,

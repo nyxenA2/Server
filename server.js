@@ -64,10 +64,7 @@ startSteamPrefetch();
 // Friends, presence, SSE events, co-op invites + UDP relay.
 const friends = require('./friends')(app, { db, requireAuth });
 // Plan/sapphire/quota changes reach the launcher's account chip as a push.
-// Discord cabinets: plan/sapphire changes refresh the card, tier expiry warnings.
-const discordEvents = require('./lib/discordEvents');
-db.setOnStatusChange((email) => { friends.send(email, { type: 'status' }); discordEvents.notifyStatus(email); });
-discordEvents.startDiscordEvents();
+db.setOnStatusChange((email) => friends.send(email, { type: 'status' }));
 db.setOnNotification(() => friends.sendAll({ type: 'notification' }));
 // P2P rooms + WebRTC signaling + TURN credentials (rides friends' SSE stream).
 require('./rooms')(app, { requireAuth, isDiscordBot, db, friends, gameName: (id) => catalog.GAME_NAMES.get(String(id)) });

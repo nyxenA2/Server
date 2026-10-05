@@ -44,7 +44,8 @@ router.get('/api/referral-ledger', (req, res) => {
   }));
   const total_earned = db.getReferralEarnings(user.email);
   const total_paid = db.getReferralPaid(user.email);
-  res.json({ items, total_earned, total_paid, balance: total_earned - total_paid });
+  const paid = db.getReferralPaidList(user.email, 50).map((p) => ({ amount: p.amount, created_at: new Date(p.created_at).toISOString() }));
+  res.json({ items, paid, total_earned, total_paid, balance: total_earned - total_paid });
 });
 
 // "История приглашений": who this account referred and whether that account
@@ -94,8 +95,10 @@ function payoutSettingsView(s) {
   };
 }
 
+// Readable from the website too; changing them stays launcher-only (POST
+// below): a website login is just a password, and this is where money goes.
 router.get('/api/payout-settings', (req, res) => {
-  const user = requireAuth(req, res);
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   res.json({ settings: payoutSettingsView(db.getPayoutSettings(user.email)) });
 });

@@ -9,7 +9,6 @@ const { ROOT } = require('../lib/config');
 const { normEmail, isBotAdmin, discordAccountPayload } = require('../lib/auth');
 const { botAdminLimiter } = require('../lib/limiters');
 const { reloadGamesNow } = require('../lib/catalog');
-const { notifyPayoutSent } = require('../lib/discordEvents');
 
 const router = express.Router();
 
@@ -164,8 +163,8 @@ router.get('/api/bot-admin/payouts', (req, res) => {
   if (user) res.json(payoutsView(user));
 });
 
-// The admin sent `amount` rubles: logged, taken off the balance, and the
-// user's cabinet hears about it.
+// The admin sent `amount` rubles: logged and taken off the balance (the
+// user sees it in the website/launcher payout ledger).
 router.post('/api/bot-admin/payouts/mark', (req, res) => {
   const user = botAdminUser(req, res);
   if (!user) return;
@@ -173,8 +172,7 @@ router.post('/api/bot-admin/payouts/mark', (req, res) => {
   const balance = db.getReferralEarnings(user.email) - db.getReferralPaid(user.email);
   if (!Number.isInteger(amount) || amount < 1 || amount > balance)
     return res.status(400).json({ error: `Сумма — целое число от 1 до ${balance}` });
-  const id = db.addReferralPaid(user.email, amount, req.get('x-bot-admin-actor') || null);
-  notifyPayoutSent(user.email, id, amount);
+  db.addReferralPaid(user.email, amount, req.get('x-bot-admin-actor') || null);
   res.json(payoutsView(user));
 });
 

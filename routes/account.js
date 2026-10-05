@@ -205,4 +205,21 @@ router.get('/api/top-games', (req, res) => {
   }
 });
 
+// "Сменил ПК" on the website profile: frees the hardware binding, once per 30
+// days; the next launcher login (password) binds the new machine. Admins can
+// always do it from the Discord panel.
+const HWID_SELF_RESET_MS = 30 * 24 * 60 * 60 * 1000;
+router.post('/api/unbind-hwid', profileLimiter, (req, res) => {
+  const user = requireAuth(req, res, { allowWeb: true });
+  if (!user) return;
+  if (String(user.hwid).startsWith('unbound:')) return res.json({ success: true, already: true });
+  const last = db.getHwidResetAt(user.email);
+  if (last && Date.now() - last < HWID_SELF_RESET_MS)
+    return res.status(429).json({ error: 'Too soon', next_at: new Date(last + HWID_SELF_RESET_MS).toISOString() });
+  db.rebindHwid(user.email, `unbound:${user.email}`);
+  db.setHwidResetAt(user.email);
+  console.log(`[ACCOUNT] ${user.email} unbound its hardware`);
+  res.json({ success: true });
+});
+
 module.exports = router;

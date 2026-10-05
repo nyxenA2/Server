@@ -9,7 +9,6 @@ const { JWT_SECRET, DEBUG_CODES } = require('../lib/config');
 const { tooLong, EMAIL_RE } = require('../lib/util');
 const { safeEqual, normEmail, requireAuth, freeHwidForClaim } = require('../lib/auth');
 const { sendMail, generate6 } = require('../lib/mail');
-const { notifyReferralVerified } = require('../lib/discordEvents');
 const { authLimiter, codeLimiter } = require('../lib/limiters');
 
 const router = express.Router();
@@ -228,10 +227,7 @@ router.post('/api/verify-email', codeLimiter, async (req, res) => {
   const REFERRAL_BONUS = 65; // mirrors ReferralBonusModal in the launcher
   if (wasFirstVerification && user.referred_by) {
     const referrer = db.getUserByReferralCode(user.referred_by);
-    if (referrer) {
-      db.addSapphires(referrer.email, REFERRAL_BONUS);
-      notifyReferralVerified(referrer.email, user.email, REFERRAL_BONUS);
-    }
+    if (referrer) db.addSapphires(referrer.email, REFERRAL_BONUS);
     // Welcome bonus for the account that entered the code — the sign-up
     // screen promises 25 sapphires for having a referral code, paid out on
     // the same "verified a real email" gate as the referrer's own cut.

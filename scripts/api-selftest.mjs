@@ -224,31 +224,6 @@ try {
   assert.equal((await call('GET', '/api/user-status', { token: A })).body.discord.id, '123456'); ok('status shows the link');
   assert.equal((await call('GET', '/api/discord/referrals?discord_id=123456', { headers: DISCORD })).body.total_earned, 137); ok('referrals view');
 
-  section('discord cabinet');
-  const events = async () => (await call('GET', '/api/discord/events', { headers: DISCORD })).body.events;
-  assert.equal((await call('GET', '/api/discord/cabinet?discord_id=123456', { headers: DISCORD })).status, 404); ok('no cabinet yet');
-  assert.equal((await call('POST', '/api/discord/cabinet', { headers: DISCORD, body: { discord_id: '123456', thread_id: 'x' } })).status, 400); ok('cabinet ids are validated');
-  await call('POST', '/api/discord/cabinet', { headers: DISCORD, body: { discord_id: '123456', thread_id: '9000001', card_message_id: '9000002' } });
-  assert.equal((await call('GET', '/api/discord/cabinet?discord_id=123456', { headers: DISCORD })).body.thread_id, '9000001'); ok('cabinet saved');
-  assert.equal((await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 138 } })).status, 400); ok('cannot pay more than the balance');
-  const paid = (await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 100 } })).body;
-  assert.equal(paid.balance, 37); assert.equal(paid.paid, 100); ok('payout marked, balance drops');
-  assert.equal((await call('GET', '/api/referral-ledger', { token: A })).body.balance, 37); ok('ledger shows the balance');
-  let ev = await events();
-  const sent = ev.find((e) => e.kind === 'payout_sent');
-  assert.equal(sent.payload.amount, 100); assert.equal(sent.thread_id, '9000001'); assert.equal(sent.discord_id, '123456'); ok('payout event queued for the cabinet');
-  await call('POST', '/api/discord/events/ack', { headers: DISCORD, body: { ids: ev.map((e) => e.id) } });
-  assert.equal((await events()).length, 0); ok('acked events are gone');
-  await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 1 } });
-  await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: -1 } });
-  ev = await events();
-  assert.equal(ev.filter((e) => e.kind === 'status').length, 1); ok('a burst of changes is one card refresh');
-  await call('POST', '/api/discord/events/ack', { headers: DISCORD, body: { ids: ev.map((e) => e.id) } });
-  assert.equal((await call('POST', '/api/discord/unbind-hwid', { headers: DISCORD, body: { discord_id: '123456' } })).body.success, true); ok('self-service hardware reset');
-  assert.equal((await call('GET', '/api/user-status', { token: A })).status, 401); ok('old token dies with the binding');
-  A = (await call('POST', '/api/login', { body: { email: 'apitest-a@selftest.local', password: 'pass12345', hwid: 'hw-a' } })).body.token;
-  assert.ok(A); ok('next login binds the machine again');
-  assert.equal((await call('POST', '/api/discord/unbind-hwid', { headers: DISCORD, body: { discord_id: '123456' } })).status, 429); ok('self-service reset is once per 30 days');
   await call('POST', '/api/discord/unlink', { headers: DISCORD, body: { discord_id: '123456' } });
   assert.equal((await call('GET', '/api/discord/whoami?discord_id=123456', { headers: DISCORD })).status, 404); ok('unlink');
 
@@ -256,7 +231,7 @@ try {
   assert.equal((await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local')).status, 403); ok('panel needs its own secret');
   assert.equal((await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local', { headers: DISCORD })).status, 403); ok('the bot read-only secret is not enough');
   const card = (await call('GET', '/api/bot-admin/user?email=apitest-a@selftest.local', { headers: BOT })).body;
-  assert.equal(card.rentals, 1); assert.equal(card.referral_earned, 137); assert.equal(card.referral_balance, 37); ok('user card');
+  assert.equal(card.rentals, 1); assert.equal(card.referral_earned, 137); assert.equal(card.referral_balance, 137); ok('user card');
   assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 10 } })).body.sapphires, 496 + 0 + d1.awarded); ok('grant sapphires');
   assert.equal((await call('POST', '/api/bot-admin/user/sapphires', { headers: BOT, body: { email: 'apitest-a@selftest.local', delta: 0 } })).status, 400);
   assert.equal((await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-b@selftest.local', tier: 'PRO', days: 30 } })).body.tier, 'PRO'); ok('set tier');
@@ -265,7 +240,20 @@ try {
   const promo = (await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 50 } })).body.key;
   assert.match(promo.code, /^NOVA-[0-9A-F]{12}$/); assert.equal(promo.source, 'admin'); ok('promo code');
   assert.equal((await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 0 } })).status, 400);
-  assert.deepEqual((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners.map((p) => [p.email, p.balance]), [['apitest-a@selftest.local', 37]]); ok('earners list');
+  assert.deepEqual((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners.map((p) => [p.email, p.balance]), [['apitest-a@selftest.local', 137]]); ok('earners list');
+  assert.equal((await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 138 } })).status, 400); ok('cannot pay more than the balance');
+  const paid = (await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 100 } })).body;
+  assert.equal(paid.balance, 37); assert.equal(paid.paid, 100); ok('payout marked, balance drops');
+  const led2 = (await call('GET', '/api/referral-ledger', { token: A })).body;
+  assert.equal(led2.balance, 37); assert.equal(led2.paid[0].amount, 100); ok('ledger shows the balance and payouts');
+  assert.equal((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners[0].balance, 37); ok('earners show what is left');
+
+  section('self-service hardware reset');
+  assert.equal((await call('POST', '/api/unbind-hwid', { token: A })).body.success, true); ok('unbind');
+  assert.equal((await call('GET', '/api/user-status', { token: A })).status, 401); ok('old token dies with the binding');
+  A = (await call('POST', '/api/login', { body: { email: 'apitest-a@selftest.local', password: 'pass12345', hwid: 'hw-a' } })).body.token;
+  assert.ok(A); ok('next login binds the machine again');
+  assert.equal((await call('POST', '/api/unbind-hwid', { token: A })).status, 429); ok('once per 30 days');
   assert.equal((await call('GET', '/api/bot-admin/payouts?email=apitest-a@selftest.local', { headers: BOT })).body.payout_settings.account, '+79991234567'); ok('admin sees the full payout account');
   assert.ok((await call('POST', '/api/bot-admin/games/reload', { headers: BOT })).body.counts.standard > 10); ok('reload games');
   assert.equal((await call('POST', '/api/bot-admin/announce', { headers: BOT, body: { title: 'Hello from the selftest', body: 'x' } })).body.kind, 'post'); ok('announce');

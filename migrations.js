@@ -65,4 +65,10 @@ module.exports = [
       );
     `),
   },
+  {
+    // The cabinet moved from Discord to the website (same day): its thread
+    // registry and event queue go.
+    name: 'drop-discord-cabinets',
+    up: (db) => db.exec('DROP TABLE discord_cabinets; DROP TABLE discord_events;'),
+  },
 ];
