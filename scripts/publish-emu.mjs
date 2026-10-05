@@ -1,9 +1,14 @@
 // Builds the emulator zips the launcher downloads on first use and uploads them
 // to the VPS (storage/novaemu/, served through fileGate: login + device check).
-//   node scripts/publish-emu.mjs [--dry]
+//   node scripts/publish-emu.mjs [--dry]                       upstream release (below)
+//   node scripts/publish-emu.mjs --local <dir> --tag <tag> [--dry]
+//     Nova's own build: <dir> holds x64/steam_api64.dll and x86/steam_api.dll
+//     (gbe_fork/build/win/vs2026/release/experimental after build_nova.bat);
+//     uploaded as <stem>-<tag>.zip — the tag must equal EMU_TAG in emu.rs, and a
+//     new build needs a new tag so launchers already out keep their own file.
 //
-// The DLLs come from the pinned gbe_fork release below (archive hash checked),
-// and their hashes must equal the EMU_SHA256 table in the launcher's emu.rs:
+// The upstream DLLs come from the pinned gbe_fork release below (archive hash
+// checked); either way their hashes must equal the EMU_SHA256 table in emu.rs:
 // that table is what the launcher enforces before putting a DLL into a game
 // folder, so a mismatch here aborts instead of publishing something the
 // launcher would reject. Windows only (uses System32\tar.exe for 7z and zip).
@@ -24,6 +29,10 @@ const REMOTE_DIR = '/root/nova-server/storage/novaemu';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const EMU_RS = path.join(here, '..', '..', 'NovaLauncher', 'src-tauri', 'src', 'emu.rs');
 const dry = process.argv.includes('--dry');
+const argOf = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : null; };
+const local = argOf('--local');
+const tag = argOf('--tag');
+if (local && !/^[a-z0-9]+$/.test(tag ?? '')) throw new Error('--local needs --tag <letters/digits>, the EMU_TAG of emu.rs');
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 const tar = path.join(process.env.SystemRoot ?? 'C:/Windows', 'System32', 'tar.exe');
 
@@ -35,17 +44,22 @@ const pinned = Object.fromEntries(
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'nova-emu-'));
 let vps;
 try {
-  const archive = Buffer.from(await (await fetch(GBE_URL)).arrayBuffer());
-  if (sha256(archive) !== GBE_SHA256) throw new Error(`gbe_fork archive hash mismatch: ${sha256(archive)}`);
-  writeFileSync(path.join(tmp, 'gbe.7z'), archive);
-  execFileSync(tar, ['-xf', 'gbe.7z'], { cwd: tmp });
+  if (local) {
+    const emuTag = readFileSync(EMU_RS, 'utf8').match(/const EMU_TAG: &str = "([a-z0-9]+)";/)?.[1];
+    if (emuTag !== tag) throw new Error(`--tag ${tag} but emu.rs EMU_TAG is ${emuTag}`);
+  } else {
+    const archive = Buffer.from(await (await fetch(GBE_URL)).arrayBuffer());
+    if (sha256(archive) !== GBE_SHA256) throw new Error(`gbe_fork archive hash mismatch: ${sha256(archive)}`);
+    writeFileSync(path.join(tmp, 'gbe.7z'), archive);
+    execFileSync(tar, ['-xf', 'gbe.7z'], { cwd: tmp });
+  }
 
   const zips = [];
   for (const [arch, file] of FILES) {
-    const dll = path.join(tmp, 'release', 'experimental', arch, file);
+    const dll = local ? path.join(local, arch, file) : path.join(tmp, 'release', 'experimental', arch, file);
     const hash = sha256(readFileSync(dll));
-    if (hash !== pinned[file]) throw new Error(`${file}: archive has ${hash}, emu.rs pins ${pinned[file]}`);
-    const zip = file.replace(/\.dll$/, '.zip');
+    if (hash !== pinned[file]) throw new Error(`${file}: build has ${hash}, emu.rs pins ${pinned[file]}`);
+    const zip = file.replace(/\.dll$/, local ? `-${tag}.zip` : '.zip');
     // One entry named like the DLL (the launcher reads it by name).
     execFileSync(tar, ['-a', '-c', '-f', path.join(tmp, zip), '-C', path.dirname(dll), file]);
     zips.push(zip);
@@ -57,7 +71,7 @@ try {
   // nginx (www-data) serves these through X-Accel: the files must be world-readable.
   vps.ssh(`mkdir -p ${REMOTE_DIR} && chmod 755 ${REMOTE_DIR}`);
   vps.scp([...zips.map((z) => path.join(tmp, z)), `root@<VPS_IP>:${REMOTE_DIR}/`]);
-  const sums = vps.ssh(`chmod 644 ${REMOTE_DIR}/*.zip && cd ${REMOTE_DIR} && sha256sum *.zip`);
+  const sums = vps.ssh(`chmod 644 ${REMOTE_DIR}/*.zip && cd ${REMOTE_DIR} && sha256sum ${zips.join(' ')}`);
   for (const z of zips) {
     const want = sha256(readFileSync(path.join(tmp, z)));
     if (!sums.includes(`${want}  ${z}`)) throw new Error(`${z}: remote hash differs after upload`);
