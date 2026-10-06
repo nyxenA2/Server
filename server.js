@@ -72,6 +72,7 @@ const rooms = require('./rooms')(app, {
   requireAuth, isDiscordBot, db, friends,
   gameName: (id) => catalog.GAME_NAMES.get(String(id)),
   isOnlineGame: (id) => catalog.ONLINE_IDS.has(String(id)),
+  gameNetwork: (id) => catalog.GAME_NETWORK.get(String(id)) ?? null,
 });
 
 // Deploy health check (scripts/deploy.mjs): the database answers, which build

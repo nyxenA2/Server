@@ -93,6 +93,15 @@ assert.deepEqual(entries().map((e) => e.id), ['3', '1']);
 assert.equal(cat.prepare('SELECT COUNT(*) AS n FROM game_depots WHERE game_id = ?').get('2').n, 0);
 assert.throws(() => store.edit(cat, '99', (e) => e), /not in the catalog/);
 assert.deepEqual(Object.keys(store.byCategory(entries())), ['standardGames', 'uniqueGames', 'adultGames', 'exclusiveGames']);
+// Photon games: network + launch options with {code}; checked on write.
+store.edit(cat, '3', (e) => ({ ...e, network: 'photon_cloud', joinArgs: '--join-code {code}' }));
+assert.deepEqual([store.getOne(cat, '3').network, store.getOne(cat, '3').joinArgs], ['photon_cloud', '--join-code {code}']);
+assert.equal('network' in store.getOne(cat, '1'), false, 'no network key on other games');
+assert.throws(() => store.edit(cat, '3', (e) => ({ ...e, network: 'lan' })), /unknown network/);
+assert.throws(() => store.edit(cat, '3', (e) => ({ ...e, joinArgs: '--join' })), /bad joinArgs/);
+assert.throws(() => store.edit(cat, '3', (e) => ({ ...e, joinArgs: '"{code}" & calc' })), /bad joinArgs/);
+assert.throws(() => store.edit(cat, '1', (e) => ({ ...e, joinArgs: '{code}' })), /needs a network/);
+store.createTables(cat); // idempotent on a database that already has the columns
 const snap = store.snapshotText(entries());
 assert.deepEqual(JSON.parse(snap).games, entries());
 assert.equal(snap.split('\n').length, entries().length + 3, 'one game per line');

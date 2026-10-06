@@ -122,4 +122,10 @@ module.exports = [
       );
     `),
   },
+  {
+    // games.network / games.join_args: Photon games share a room code through
+    // the lobby (see gamesStore.js). createTables adds whatever is missing.
+    name: 'games.network',
+    up: (db) => store.createTables(db),
+  },
 ];

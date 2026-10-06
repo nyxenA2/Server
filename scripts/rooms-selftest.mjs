@@ -90,6 +90,11 @@ try {
   await sleep(200);
   assert.equal(evB.got.filter((e) => e.type === 'room').at(-1).room.mode, 'game');
 
+  // room codes are only for Photon games (the selftest game is not one)
+  assert.equal((await call('POST', '/api/rooms/code', a, { code: 'ABC123' })).status, 400);
+  assert.equal(m.body.room.code, '');
+  assert.equal(m.body.room.network, null);
+
   // ICE creds + bot feed
   const ice = (await call('GET', '/api/rooms/ice', a)).body;
   assert.equal(ice.iceServers.length, 2);

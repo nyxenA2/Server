@@ -16,9 +16,10 @@ const MAX_ROOM_PLAYERS = 16;
 const MAX_SIGNAL_BYTES = 8 * 1024;
 const KINDS            = new Set(['offer', 'answer', 'ice', 'hello']); // hello: "my answer side is up, (re)send your offer"
 const MODES            = new Set(['off', 'net', 'game']);
+const CODE_RE          = /^[A-Za-z0-9_-]{1,32}$/; // a Photon room code shared in a lobby
 const TURN_TTL_S       = 3600;
 
-module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, friends, gameName, isOnlineGame }) {
+module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, friends, gameName, isOnlineGame, gameNetwork = () => null }) {
   const { send, statusOf, avatarUrl, friendByHandle } = friends;
   const rooms = new Map(); // id -> { id, appId, name, host, max, members:Set<email>, slots:Map<email,1..16>, mode: 'off'|'net'|'game', createdAt }
   const roomOf = new Map(); // email -> roomId
@@ -33,6 +34,11 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     avatars: Object.fromEntries([...r.members].map((m) => [nickOf(m), avatarUrl(m)])),
     // Host-controlled: 'off' | 'net' (virtual LAN only) | 'game' (LAN + game patch). Every member's launcher follows it.
     mode: r.mode,
+    // Photon games: the in-game room code a member shared ('' = none yet), and
+    // the catalog's launch options that open the game into it ({code}), if any.
+    network: gameNetwork(r.appId)?.network ?? null,
+    joinArgs: gameNetwork(r.appId)?.joinArgs ?? null,
+    code: r.code,
   });
   const freeSlot = (r) => { const used = new Set(r.slots.values()); let n = 1; while (used.has(n)) n++; return n; };
   const broadcast = (r, event, except) => { for (const m of r.members) if (m !== except) send(m, event); };
@@ -86,7 +92,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 40) : `${nickOf(user.email)}`;
     const max = Math.min(Math.max(Number(req.body?.max) || 4, 2), MAX_ROOM_PLAYERS);
     leave(user.email); // one room per account
-    const r = { id: crypto.randomBytes(4).toString('hex'), appId, name, host: user.email, max, members: new Set([user.email]), slots: new Map([[user.email, 1]]), mode: 'off', createdAt: Date.now() };
+    const r = { id: crypto.randomBytes(4).toString('hex'), appId, name, host: user.email, max, members: new Set([user.email]), slots: new Map([[user.email, 1]]), mode: 'off', code: '', createdAt: Date.now() };
     rooms.set(r.id, r);
     roomOf.set(user.email, r.id);
     res.json({ room: view(r) });
@@ -123,7 +129,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     const st = statusOf(guest);
     if (st === 'offline') return res.status(409).json({ error: 'Друг не в сети' });
     if (st === 'dnd') return res.status(409).json({ error: 'Друг не принимает приглашения' });
-    send(guest, { type: 'room_invite', from: nickOf(user.email), roomId: r.id, game: gameName(r.appId) });
+    send(guest, { type: 'room_invite', from: nickOf(user.email), roomId: r.id, game: gameName(r.appId), code: r.code || null });
     res.json({ success: true });
   });
 
@@ -136,6 +142,21 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     if (r.host !== user.email) return res.status(403).json({ error: 'Режим сети включает только хост' });
     if (!MODES.has(req.body?.mode)) return res.status(400).json({ error: 'mode: off | net | game' });
     r.mode = req.body.mode;
+    broadcast(r, { type: 'room', room: view(r) }, user.email);
+    res.json({ room: view(r) });
+  });
+
+  // Any member shares the in-game room code of a Photon game ('' clears it);
+  // everyone else gets the new room view.
+  app.post('/api/rooms/code', roomLimiter, (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const r = rooms.get(roomOf.get(user.email));
+    if (!r) return res.status(409).json({ error: 'Ты не в комнате' });
+    if (!gameNetwork(r.appId)) return res.status(400).json({ error: 'Этой игре код комнаты не нужен' });
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    if (code && !CODE_RE.test(code)) return res.status(400).json({ error: 'Код: латиница, цифры, - и _, до 32 символов' });
+    r.code = code;
     broadcast(r, { type: 'room', room: view(r) }, user.email);
     res.json({ room: view(r) });
   });
