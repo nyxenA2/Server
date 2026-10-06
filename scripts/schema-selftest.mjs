@@ -100,7 +100,10 @@ assert.equal('network' in store.getOne(cat, '1'), false, 'no network key on othe
 assert.throws(() => store.edit(cat, '3', (e) => ({ ...e, network: 'lan' })), /unknown network/);
 assert.throws(() => store.edit(cat, '3', (e) => ({ ...e, joinArgs: '--join' })), /bad joinArgs/);
 assert.throws(() => store.edit(cat, '3', (e) => ({ ...e, joinArgs: '"{code}" & calc' })), /bad joinArgs/);
-assert.throws(() => store.edit(cat, '1', (e) => ({ ...e, joinArgs: '{code}' })), /needs a network/);
+assert.throws(() => store.edit(cat, '1', (e) => ({ ...e, joinArgs: '{code}' })), /needs network/);
+assert.throws(() => store.edit(cat, '1', (e) => ({ ...e, network: 'addon', joinArgs: '{code}' })), /needs network/);
+store.edit(cat, '1', (e) => ({ ...e, network: 'addon' }));
+assert.equal(store.getOne(cat, '1').network, 'addon');
 store.createTables(cat); // idempotent on a database that already has the columns
 const snap = store.snapshotText(entries());
 assert.deepEqual(JSON.parse(snap).games, entries());

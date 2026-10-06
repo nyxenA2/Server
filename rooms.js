@@ -86,7 +86,11 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     const appId = String(req.body?.appId ?? '');
     if (!gameName(appId)) return res.status(400).json({ error: 'Неизвестная игра' });
     // A lobby only makes sense for a game with an online mode.
-    if (!isOnlineGame(appId)) return res.status(400).json({ error: 'В этой игре нет сетевой игры' });
+    if (!isOnlineGame(appId)) {
+      return res.status(400).json({ error: gameNetwork(appId)?.network === 'addon'
+        ? 'Эта игра играется по сети через «Дополнение» на её странице, лобби не нужно'
+        : 'В этой игре нет сетевой игры' });
+    }
     if (!nickOf(user.email)) return res.status(400).json({ error: 'Сначала задай ник в профиле' });
     if (rooms.size >= MAX_ROOMS) return res.status(503).json({ error: 'Слишком много комнат' });
     const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 40) : `${nickOf(user.email)}`;
@@ -153,7 +157,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     if (!user) return;
     const r = rooms.get(roomOf.get(user.email));
     if (!r) return res.status(409).json({ error: 'Ты не в комнате' });
-    if (!gameNetwork(r.appId)) return res.status(400).json({ error: 'Этой игре код комнаты не нужен' });
+    if (gameNetwork(r.appId)?.network !== 'photon_cloud') return res.status(400).json({ error: 'Этой игре код комнаты не нужен' });
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
     if (code && !CODE_RE.test(code)) return res.status(400).json({ error: 'Код: латиница, цифры, - и _, до 32 символов' });
     r.code = code;

@@ -71,7 +71,8 @@ db.setOnNotification(() => friends.sendAll({ type: 'notification' }));
 const rooms = require('./rooms')(app, {
   requireAuth, isDiscordBot, db, friends,
   gameName: (id) => catalog.GAME_NAMES.get(String(id)),
-  isOnlineGame: (id) => catalog.ONLINE_IDS.has(String(id)),
+  // 'addon' games play online only through their «Дополнение»: no lobbies for them.
+  isOnlineGame: (id) => catalog.ONLINE_IDS.has(String(id)) && catalog.GAME_NETWORK.get(String(id))?.network !== 'addon',
   gameNetwork: (id) => catalog.GAME_NETWORK.get(String(id)) ?? null,
 });
 
