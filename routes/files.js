@@ -112,7 +112,7 @@ function chargeActivation(user, appId) {
   }
   db.saveUser({ ...u, activations_this_cycle: u.activations_this_cycle + 1 });
   const name = catalog.GAME_NAMES.get(id) ?? id;
-  try { db.recordGameActivation(id, name); } catch {}
+  try { db.recordGameActivation(id, name); } catch (e) { console.error('[FILES] top-games counter:', e.message); }
   db.recordUserActivation(user.email, id, name);
   return null;
 }

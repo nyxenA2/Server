@@ -23,6 +23,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
   const { send, statusOf, avatarUrl, friendByHandle } = friends;
   const rooms = new Map(); // id -> { id, appId, name, host, max, members:Set<email>, slots:Map<email,1..16>, mode: 'off'|'net'|'game', createdAt }
   const roomOf = new Map(); // email -> roomId
+  const offlineSince = new Map(); // email -> first time seen without presence (see the sweep below)
 
   const nickOf = (email) => db.getProfile(email).nickname;
   const view = (r) => ({
@@ -43,11 +44,12 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
   const freeSlot = (r) => { const used = new Set(r.slots.values()); let n = 1; while (used.has(n)) n++; return n; };
   const broadcast = (r, event, except) => { for (const m of r.members) if (m !== except) send(m, event); };
 
-  // Host leaving closes the room: the P2P mesh is keyed on the host, so
-  // handing the room to someone else would leave guests dialing a ghost.
+  // Host leaving closes the room: only the host sets the network mode and
+  // starts the game for everyone, and a lobby nobody can steer is no use.
   function leave(email) {
     const r = rooms.get(roomOf.get(email));
     roomOf.delete(email);
+    offlineSince.delete(email);
     closeRelay(email);
     if (!r) return;
     r.members.delete(email);
@@ -165,6 +167,18 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ room: view(r) });
   });
 
+  // Host: "start the game" for everyone — each member's launcher launches it
+  // (when its own network and game patch are ready, else it says so).
+  app.post('/api/rooms/launch', roomLimiter, (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+    const r = rooms.get(roomOf.get(user.email));
+    if (!r) return res.status(409).json({ error: 'Ты не в комнате' });
+    if (r.host !== user.email) return res.status(403).json({ error: 'Запускает игру у всех только хост' });
+    broadcast(r, { type: 'room_launch', roomId: r.id }, user.email);
+    res.json({ success: true });
+  });
+
   app.post('/api/rooms/leave', roomLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -210,9 +224,19 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ rooms: [...rooms.values()].map(view) });
   });
 
-  // Members whose launcher vanished (presence expired) drop out of their room.
+  // Members whose launcher vanished drop out of their room — after a grace
+  // period. A flaky connection loses presence for a minute or two; dropping
+  // right away closed the host's room for everyone mid-game, and the only way
+  // back was relaunching the game. A member whose network helper still holds
+  // its relay socket is plainly alive.
+  const ROOM_GRACE_MS = 3 * 60 * 1000;
   setInterval(() => {
-    for (const email of [...roomOf.keys()]) if (statusOf(email) === 'offline') leave(email);
+    const now = Date.now();
+    for (const email of [...roomOf.keys()]) {
+      if (statusOf(email) !== 'offline' || relays.has(email)) { offlineSince.delete(email); continue; }
+      if (!offlineSince.has(email)) offlineSince.set(email, now);
+      else if (now - offlineSince.get(email) > ROOM_GRACE_MS) leave(email);
+    }
   }, 15 * 1000).unref();
 
   // ── Packet relay over WebSocket (wss://…/api/rooms/relay?room=<id>) ──────────

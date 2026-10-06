@@ -760,6 +760,8 @@ function ping() { return stmtPing.get().n; }
 const getGameCatalog = () => require('./lib/gamesStore').listAll(db);
 
 module.exports = {
+  // The handle itself, for a route that owns its own table (routes/pay.js orders).
+  raw: db,
   init, ping, getGameCatalog,
   addNotification, listNotifications, setOnNotification,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, rebindHwid, getUserByReferralCode, isReferralCodeTaken,

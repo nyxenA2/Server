@@ -128,4 +128,32 @@ module.exports = [
     name: 'games.network',
     up: (db) => store.createTables(db),
   },
+  {
+    // Direct payments (routes/pay.js): Telegram Stars, Crypto Pay, Skinsback,
+    // own wallets (lib/wallet.js). status: pending -> paid | failed. paid_rub
+    // is what the provider reported. Wallet orders: network, the address and
+    // amount (smallest units) asked for, and the TON subwallet index.
+    name: 'orders',
+    up: (db) => db.exec(`
+      CREATE TABLE orders (
+        id           TEXT PRIMARY KEY,
+        email        TEXT NOT NULL,
+        item         TEXT NOT NULL,
+        method       TEXT NOT NULL,
+        rub          INTEGER NOT NULL,
+        status       TEXT NOT NULL,
+        provider_ref TEXT,
+        paid_rub     REAL,
+        error        TEXT,
+        created_at   INTEGER NOT NULL,
+        paid_at      INTEGER,
+        network      TEXT,
+        pay_address  TEXT,
+        pay_units    TEXT,
+        wallet_index INTEGER UNIQUE
+      );
+      CREATE INDEX idx_orders_email ON orders (email);
+      CREATE UNIQUE INDEX idx_orders_ref ON orders (method, provider_ref);
+    `),
+  },
 ];

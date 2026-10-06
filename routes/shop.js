@@ -151,13 +151,26 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
     if (key && db.getKey(key.code)) return res.status(400).json({ error: 'Key is expired or already used by you' });
   }
   if (!key) return res.status(400).json({ error: 'Key not found in database' });
+  const r = redeemKey(user.email, key);
+  if (r.error) return res.status(400).json({ error: r.error });
+  res.json({ message: 'Activated', tier: r.saved.tier, sapphires: r.saved.sapphires });
+});
+
+// Sources where a real payment happened; their keys carry its price in `rub`.
+const PAID_SOURCES = new Set(['ggsel', 'stars', 'crypto', 'skins', 'wallet']);
+
+// Applies a key's reward to the account (and the referral payout) in one
+// transaction. Shared by /api/activate-key and the payment webhooks (pay.js),
+// which redeem a synthetic single-use key named after their order.
+// Returns { saved } or { error }.
+function redeemKey(email, key) {
+  // Re-read: a GGsel lookup or a webhook can come seconds after the caller
+  // read the user, and saving an older copy would roll back what changed meanwhile.
+  const user = { ...db.getUserByEmail(email) };
   const alreadyUsedByMe = Array.isArray(key.used_by) && key.used_by.includes(user.email);
   const isValid = key.type === 'multi_use' ? !alreadyUsedByMe : !key.used;
-  if (!isValid) return res.status(400).json({ error: 'Key is expired or already used by you' });
+  if (!isValid) return { error: 'Key is expired or already used by you' };
   const reward = key.type === 'multi_use' ? key.reward_type : key.type;
-  // Re-read: the GGsel lookup above can take seconds, and saving the copy
-  // captured before it would roll back anything that changed meanwhile.
-  user = { ...(db.getUserByEmail(user.email) ?? user) };
   if (reward === 'plus_one') {
     user.extra_activations = (user.extra_activations || 0) + 1;
   } else if (reward === 'tier_upgrade') {
@@ -167,13 +180,13 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
     const newRank     = TIER_RANK[newTier]   ?? 0;
     // STAFF has no exp_date: a key would turn it into an expiring public plan.
     if (user.tier === 'STAFF')
-      return res.status(400).json({ error: 'STAFF account: tier keys do not apply' });
+      return { error: 'STAFF account: tier keys do not apply' };
     const now = Date.now();
     const currentActive = user.exp_date && user.exp_date > now;
     // A lower-rank key while a higher tier is still running would silently
     // downgrade the account — reject instead of wasting/misusing the key.
     if (newRank < currentRank && currentActive)
-      return res.status(400).json({ error: `Already on a higher tier (${user.tier}) until it expires` });
+      return { error: `Already on a higher tier (${user.tier}) until it expires` };
     if (!currentActive) {
       user.exp_date = now + duration;
     } else if (newRank === currentRank) {
@@ -192,12 +205,12 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
   } else if (reward === 'sapphires') {
     user.sapphires = (user.sapphires || 0) + (key.cycles || 0);
   } else {
-    return res.status(400).json({ error: `Unknown reward type: ${reward}` });
+    return { error: `Unknown reward type: ${reward}` };
   }
   key.used_by = [...(key.used_by ?? []), user.email];
   if (key.type !== 'multi_use') key.used = true;
 
-  const paidRub = key.source === 'ggsel' ? (key.rub || 0)
+  const paidRub = PAID_SOURCES.has(key.source) ? (key.rub || 0)
     : key.source === 'funpay' && reward === 'sapphires' ? (key.cycles || 0) : 0;
   let payout = null;
   if (paidRub > 0 && user.referred_by) {
@@ -219,8 +232,8 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
 
   const saved = db.activateKeyTx(user, key, payout);
   console.log(`[KEY] Успешно для ${user.email}, tier=${user.tier}`);
-  res.json({ message: 'Activated', tier: saved.tier, sapphires: saved.sapphires });
-});
+  return { saved };
+}
 
 // Plans are sold only for real money now (GGsel lots, redeemed through
 // /api/activate-key). Kept as a route so older launchers get a readable error.
@@ -285,3 +298,4 @@ router.get('/api/rentals', (req, res) => {
 });
 
 module.exports = router;
+module.exports.redeemKey = redeemKey;

@@ -90,6 +90,14 @@ try {
   await sleep(200);
   assert.equal(evB.got.filter((e) => e.type === 'room').at(-1).room.mode, 'game');
 
+  // host-only "start the game for everyone", pushed to members
+  assert.equal((await call('POST', '/api/rooms/launch', b)).status, 403);
+  assert.equal((await call('POST', '/api/rooms/launch', c)).status, 409);
+  assert.equal((await call('POST', '/api/rooms/launch', a)).status, 200);
+  await sleep(200);
+  assert.ok(evB.got.some((e) => e.type === 'room_launch' && e.roomId === id));
+  assert.ok(!evA.got.some((e) => e.type === 'room_launch'));
+
   // room codes are only for Photon games (the selftest game is not one)
   assert.equal((await call('POST', '/api/rooms/code', a, { code: 'ABC123' })).status, 400);
   assert.equal(m.body.room.code, '');

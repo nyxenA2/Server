@@ -35,7 +35,11 @@ app.use((err, req, res, next) => {
   if (err && err.message === 'Not allowed by CORS') return res.status(403).json({ error: 'Forbidden' });
   next(err);
 });
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({
+  limit: '1mb',
+  // Crypto Pay signs the exact bytes it sent (routes/pay.js).
+  verify: (req, _res, buf) => { if (req.url.startsWith('/api/pay/')) req.rawBody = buf; },
+}));
 // Express 5 leaves req.body undefined when no parser ran (no JSON body);
 // the handlers destructure it, so keep Express 4's empty-object default.
 app.use((req, _res, next) => { req.body ??= {}; next(); });
@@ -48,6 +52,7 @@ setInterval(() => { db.pruneExpiredDownloadTokens(); db.pruneLoginFails(); }, 5 
 app.use(require('./routes/auth'));
 app.use(require('./routes/referrals'));
 app.use(require('./routes/shop'));
+app.use(require('./routes/pay'));
 app.use(require('./routes/account'));
 app.use(require('./routes/admin'));
 app.use(require('./routes/discord'));
@@ -114,6 +119,7 @@ process.on('unhandledRejection', (err) => console.error('[ERROR] Unhandled:', er
 
 const server = app.listen(PORT, HOST, () => {
   console.log(`[GRIM] Сервер запущен на ${HOST}:${PORT} | Пользователей: ${db.getAllUsers().length}`);
+  require('./routes/pay').startPayments();
 });
 // Lobby packet relay (WebSocket upgrades on /api/rooms/relay), see rooms.js.
 rooms.attachRelay(server);
