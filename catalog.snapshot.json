@@ -26,7 +26,7 @@
   {"id":"322170","name":"Geometry Dash","category":"standard","online":false,"depots":[{"id":"322171","manifest":"3816559102876907245"},{"id":"322172","manifest":"8780295549609362522"}]},
   {"id":"1943950","name":"Escape The Backrooms","category":"standard","online":true,"depots":[{"id":"1943951","manifest":"740479633715325867"}]},
   {"id":"105600","name":"Terraria","category":"standard","online":true,"depots":[{"id":"105601","manifest":"5751495116255795831"},{"id":"105602","manifest":"3908368967129848993"},{"id":"105603","manifest":"387313944418126565"}]},
-  {"id":"2881650","name":"Content Warning","category":"standard","online":true,"depots":[{"id":"2881651","manifest":"8102381819998751047"}]},
+  {"id":"2881650","name":"Content Warning","category":"standard","online":true,"network":"photon_cloud","depots":[{"id":"2881651","manifest":"8102381819998751047"}]},
   {"id":"648800","name":"Raft","category":"standard","online":true,"depots":[{"id":"648801","manifest":"4830832075480360897"}]},
   {"id":"268910","name":"Cuphead","category":"standard","online":true,"depots":[{"id":"1117850","manifest":"7764187989484304781"},{"id":"268911","manifest":"2961019062399342472"},{"id":"268912","manifest":"8936126933278923535"},{"id":"1117851","manifest":"4830840309801799910"}]},
   {"id":"367520","name":"Hollow Knights","category":"standard","online":false,"depots":[{"id":"367521","manifest":"257781644874438846"},{"id":"367522","manifest":"6809616861563627670"},{"id":"367523","manifest":"708613018541602983"}]},
