@@ -26,9 +26,8 @@ router.post('/api/admin/add-key', adminLimiter, (req, res) => {
   if (cycles !== undefined && (!Number.isInteger(cycles) || cycles < 1))
     return res.status(400).json({ error: 'cycles must be a positive integer' });
   // 'admin' (default) = a comp/goodwill key: no referral commission. Pass
-  // source: 'funpay' only for a key that is an actual paid sapphire pack —
-  // the default used to be 'funpay', so a forgotten field paid a referrer
-  // real rubles for a gift.
+  // source: 'funpay' only for a key that is an actual paid sapphire pack, so a
+  // forgotten field never pays a referrer real rubles for a gift.
   const validSources = ['funpay', 'admin'];
   if (source !== undefined && !validSources.includes(source))
     return res.status(400).json({ error: `Invalid source. Valid: ${validSources.join(', ')}` });

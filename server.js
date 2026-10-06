@@ -5,7 +5,7 @@ const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
 const db = require('./db');
-db.init(path.join(__dirname, 'users.json'));
+db.init();
 const { PORT, HOST } = require('./lib/config');
 const { isDiscordBot, requireAuth } = require('./lib/auth');
 const { globalLimiter } = require('./lib/limiters');
@@ -19,7 +19,6 @@ app.disable('x-powered-by');
 const CORS_ALLOWLIST = (process.env.CORS_ORIGINS || '')
   .split(',').map(s => s.trim()).filter(Boolean);
 function corsOrigin(origin, cb) {
-
   if (!origin) return cb(null, true);
   if (CORS_ALLOWLIST.includes(origin)) return cb(null, true);
   if (/^tauri:\/\//.test(origin)) return cb(null, true);
@@ -46,7 +45,6 @@ app.use(globalLimiter);
 // Housekeeping: spent download tokens and expired login lockouts.
 setInterval(() => { db.pruneExpiredDownloadTokens(); db.pruneLoginFails(); }, 5 * 60 * 1000);
 
-// Routes, in the order they were registered when this was one file.
 app.use(require('./routes/auth'));
 app.use(require('./routes/referrals'));
 app.use(require('./routes/shop'));

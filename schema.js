@@ -13,6 +13,12 @@ const migrations = require('./migrations');
 // Content address of an avatar (GET /api/avatar/:hash, profiles.avatar_hash).
 const avatarHash = (a) => (a ? crypto.createHash('sha256').update(a).digest('hex').slice(0, 32) : null);
 
+// Idempotent ADD COLUMN: an existing column is fine, any other error is not.
+function addColumn(db, table, columnDef) {
+  try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`); }
+  catch (e) { if (!/duplicate column name/i.test(e.message)) throw e; }
+}
+
 function applyLegacySchema(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -100,7 +106,7 @@ function applyLegacySchema(db) {
       expires_at INTEGER NOT NULL
     );
     -- One row per sapphire promo code (100/250/500, sold on FunPay) redeemed by
-    -- an account that has referred_by set — the promoter's 55% ruble cut ledger.
+    -- an account that has referred_by set — the referrer's 55% ruble cut ledger.
     -- Written atomically with the redemption itself (see activateKeyTx) so a
     -- crash mid-write can never credit the commission without recording it,
     -- or vice versa.
@@ -129,27 +135,23 @@ function applyLegacySchema(db) {
     );
   `);
 
-  try { db.exec(`ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN verify_code TEXT`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN verify_code_exp INTEGER`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN reset_code TEXT`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN reset_code_exp INTEGER`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN contact_email TEXT`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN pending_email TEXT`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN reset_code_exp INTEGER`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN sapphires INTEGER NOT NULL DEFAULT 0`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN login_streak INTEGER NOT NULL DEFAULT 0`); } catch {}
-  try { db.exec(`ALTER TABLE users ADD COLUMN last_login_ymd TEXT`); } catch {}
-  // Promoter: admin-flagged affiliate account (set via /api/admin/set-promoter).
-  // Earns the 55% ruble purchase commission (referral_payouts) instead of the flat
-  // 100-sapphire signup bonus a regular referrer gets — see server.js's
-  // /api/verify-email and /api/activate-key referral logic.
-  try { db.exec(`ALTER TABLE users ADD COLUMN is_promoter INTEGER NOT NULL DEFAULT 0`); } catch {}
+  addColumn(db, 'users', 'email_verified INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'users', 'verify_code TEXT');
+  addColumn(db, 'users', 'verify_code_exp INTEGER');
+  addColumn(db, 'users', 'reset_code TEXT');
+  addColumn(db, 'users', 'reset_code_exp INTEGER');
+  addColumn(db, 'users', 'contact_email TEXT');
+  addColumn(db, 'users', 'pending_email TEXT');
+  addColumn(db, 'users', 'token_version INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'users', 'sapphires INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'users', 'login_streak INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'users', 'last_login_ymd TEXT');
+  // Promoter: admin-flagged affiliate account (/api/admin/set-promoter).
+  addColumn(db, 'users', 'is_promoter INTEGER NOT NULL DEFAULT 0');
   // Existing rows default to 'funpay' (same as the column default) — every key
   // created before this column existed was a FunPay sapphire pack, so nothing
   // that used to earn referral commission stops earning it.
-  try { db.exec(`ALTER TABLE keys ADD COLUMN source TEXT NOT NULL DEFAULT 'funpay'`); } catch {}
+  addColumn(db, 'keys', "source TEXT NOT NULL DEFAULT 'funpay'");
 
   // One-time rename of the old tier vocabulary to the current one — safe to
   // run on every boot, becomes a no-op once every row has the new names.
@@ -169,7 +171,7 @@ function applyLegacySchema(db) {
   // avatar_hash: content address for GET /api/avatar/:hash, so friend lists
   // carry a short cacheable URL instead of the whole data URL (up to 200 KB)
   // on every refresh. Backfilled once for profiles saved before the column.
-  try { db.exec('ALTER TABLE profiles ADD COLUMN avatar_hash TEXT'); } catch {}
+  addColumn(db, 'profiles', 'avatar_hash TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS profiles_avatar_hash ON profiles (avatar_hash)');
   {
     const set = db.prepare('UPDATE profiles SET avatar_hash = ? WHERE email = ?');
@@ -223,8 +225,8 @@ function applyLegacySchema(db) {
   // nickname) and sign-up time. Kept out of userCache/saveUser on purpose:
   // both are written once and never by the upsert. Old accounts get their
   // rowid as id; their created_at stays NULL (never recorded before).
-  try { db.exec('ALTER TABLE users ADD COLUMN public_id INTEGER'); } catch {}
-  try { db.exec('ALTER TABLE users ADD COLUMN created_at INTEGER'); } catch {}
+  addColumn(db, 'users', 'public_id INTEGER');
+  addColumn(db, 'users', 'created_at INTEGER');
   db.exec(`
     UPDATE users SET public_id = rowid WHERE public_id IS NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS users_public_id ON users (public_id);

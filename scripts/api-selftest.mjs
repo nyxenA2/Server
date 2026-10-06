@@ -97,6 +97,13 @@ try {
   assert.equal((await call('POST', '/api/login', { body: { email: 'apitest-a@selftest.local', password: 'wrong-password', hwid: 'hw-a' } })).status, 400); ok('wrong password rejected');
   assert.ok((await call('POST', '/api/login', { body: { email: 'APITEST-A@selftest.local', password: 'pass12345', hwid: 'hw-a' } })).body.token); ok('login (e-mail is case-insensitive)');
   assert.ok((await call('POST', '/api/web-login', { body: { email: 'apitest-a@selftest.local', password: 'pass12345' } })).body.token); ok('web login');
+  {
+    const from = (ip) => ({ headers: { 'x-forwarded-for': ip }, body: { email: 'apitest-a@selftest.local', password: 'wrong-password' } });
+    for (let i = 0; i < 8; i++) await call('POST', '/api/web-login', from('203.0.113.9'));
+    assert.equal((await call('POST', '/api/web-login', from('203.0.113.9'))).status, 429);
+    assert.ok((await call('POST', '/api/web-login', { headers: { 'x-forwarded-for': '203.0.113.10' }, body: { email: 'apitest-a@selftest.local', password: 'pass12345' } })).body.token);
+    ok('8 wrong passwords lock that IP only, the owner still logs in');
+  }
   assert.equal((await call('GET', '/api/user-status')).status, 401); ok('status needs a token');
   let st = (await call('GET', '/api/user-status', { token: A })).body;
   assert.equal(st.tier, 'FREE'); assert.equal(st.email_verified, false); ok('fresh account is FREE, unverified');
@@ -148,7 +155,7 @@ try {
   section('catalog and rentals');
   const games = (await call('GET', '/api/games')).body;
   assert.ok(Array.isArray(games) && games.length > 10 && games[0].id && games[0].depots); ok('/api/games');
-  assert.ok((await call('GET', '/api/games-showcase')).body.every((g) => Object.keys(g).sort().join() === 'category,id,name,online')); ok('showcase has no depots, says which games are online');
+  assert.ok((await call('GET', '/api/games-showcase')).body.every((g) => /^category,id,name,(network,)?online$/.test(Object.keys(g).sort().join()))); ok('showcase has no depots, says which games are online');
   assert.ok(Array.isArray((await call('GET', '/api/mods')).body.mods)); ok('/api/mods');
   const slim = (await call('GET', '/api/games?slim=1')).body;
   assert.equal(slim.length, games.length); assert.ok(slim.every((g) => !('depots' in g))); ok('/api/games?slim=1 leaves depots out');

@@ -10,6 +10,19 @@ const { catalog } = require('../lib/catalog');
 
 const router = express.Router();
 
+// Referral commission: any paid purchase (a GGsel lot or a legacy FunPay
+// sapphire pack) by an account with `referred_by` set pays its referrer 55%
+// of the price in RUBLES, paid out by hand on the referrer's payout day
+// (/api/payout-settings); this only adds the ledger row. GGsel keys carry
+// their lot price (`rub`, from GGSEL_GOODS); a FunPay sapphire pack costs
+// 1 ruble per sapphire. Comp keys (source 'admin') never pay: no real
+// purchase happened.
+const REFERRAL_COMMISSION_RATE = 0.55;
+// Flat sapphire bonus for the referrer on the referred account's FIRST paid
+// purchase (no cap): a verified throwaway inbox costs nothing, a purchase
+// does. Mirrors the launcher's ReferralBonusModal.
+const REFERRAL_BONUS = 65;
+
 // ── GGsel (seller.ggsel.com, Digiseller-style API) ───────────────────────────
 // A buyer gets a unique code after paying; /api/activate-key accepts it and
 // maps the purchased product to a reward via GGSEL_GOODS in .env, e.g.
@@ -87,7 +100,7 @@ async function ggselKeyFromUniqueCode(code) {
 const SHOP_TTL = 60 * 60 * 1000;
 let shopCache = null; // { at, lots }
 router.get('/api/shop', async (_req, res) => {
-  if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return res.json({ lots: shopCache.lots });
+  if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return res.json({ lots: shopCache.lots, rentals: RENTAL_PRICES });
   try {
     const goods = JSON.parse(process.env.GGSEL_GOODS || '{}');
     const token = await ggselAuth();
@@ -105,11 +118,11 @@ router.get('/api/shop', async (_req, res) => {
         ...goods[String(row.id_goods)],
       }));
     shopCache = { at: Date.now(), lots };
-    res.json({ lots });
+    res.json({ lots, rentals: RENTAL_PRICES });
   } catch (e) {
     console.error('[SHOP]', e.message);
-    if (shopCache) return res.json({ lots: shopCache.lots });
-    res.status(502).json({ error: 'Shop unavailable' });
+    if (shopCache) return res.json({ lots: shopCache.lots, rentals: RENTAL_PRICES });
+    res.status(502).json({ error: 'Shop unavailable', rentals: RENTAL_PRICES });
   }
 });
 
@@ -123,7 +136,7 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Missing key_code' });
   }
   const key_code = String(raw).trim().toUpperCase();
-  console.log(`[KEY] Активация: "${key_code}" для ${user.email}`);
+  console.log(`[KEY] Активация: "${key_code.slice(0, 4)}…" для ${user.email}`);
   let key = db.getKey(key_code);
   if (!key && GGSEL_CODE_RE.test(String(raw).trim())) {
     // Not one of our keys — maybe a GGsel purchase's unique code, entered in
@@ -184,18 +197,6 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
   key.used_by = [...(key.used_by ?? []), user.email];
   if (key.type !== 'multi_use') key.used = true;
 
-  // Referral commission: any paid purchase (a GGsel lot or a legacy FunPay
-  // sapphire pack) by an account with `referred_by` set pays its referrer 55%
-  // of the price in RUBLES, paid out by hand on the referrer's payout day
-  // (/api/payout-settings); this only adds the ledger row. GGsel keys carry
-  // their lot price (`rub`, from GGSEL_GOODS); a FunPay sapphire pack costs
-  // 1 ruble per sapphire. Comp keys (source 'admin') never pay: no real
-  // purchase happened.
-  const REFERRAL_COMMISSION_RATE = 0.55;
-  // Flat sapphire bonus for the referrer on the referred account's FIRST paid
-  // purchase (no cap). It used to be paid on email verification, which a
-  // throwaway inbox satisfies for free. Mirrors the launcher's ReferralBonusModal.
-  const REFERRAL_BONUS = 65;
   const paidRub = key.source === 'ggsel' ? (key.rub || 0)
     : key.source === 'funpay' && reward === 'sapphires' ? (key.cycles || 0) : 0;
   let payout = null;

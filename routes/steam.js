@@ -7,7 +7,6 @@ const { artFile, KINDS } = require('../lib/art');
 const router = express.Router();
 
 router.get('/api/steam-desc/:appId', async (req, res) => {
-
   res.set('Cross-Origin-Resource-Policy', 'cross-origin');
 
   const appId = parseInt(req.params.appId, 10);

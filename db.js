@@ -1,7 +1,6 @@
 'use strict';
 const Database = require('better-sqlite3');
 const path     = require('path');
-const fs       = require('fs');
 const DB_FILE = process.env.GRIM_DB_PATH || path.join(__dirname, 'grim.db');
 const db      = new Database(DB_FILE);
 db.pragma('journal_mode = WAL');
@@ -275,9 +274,10 @@ const deleteUserTx = db.transaction((email) => {
     discord_links: db.prepare('SELECT * FROM discord_links WHERE email = ?').all(email),
   };
   if (!backup.user) return null;
-  for (const table of ['users', 'profiles', 'game_rentals', 'user_activations', 'discord_links', 'discord_link_codes', 'login_fails', 'beta_testers', 'hwid_resets', 'reports', 'account_ips', 'devices']) {
+  for (const table of ['users', 'profiles', 'game_rentals', 'user_activations', 'discord_links', 'discord_link_codes', 'beta_testers', 'hwid_resets', 'reports', 'account_ips', 'devices']) {
     db.prepare(`DELETE FROM ${table} WHERE email = ?`).run(email);
   }
+  db.prepare('DELETE FROM login_fails WHERE substr(email, 1, ?) = ?').run(email.length + 1, email + '|');
   db.prepare('DELETE FROM code_fails WHERE email IN (?, ?, ?)').run(email, `reset:${email}`, `verify:${email}`);
   return backup;
 });
@@ -354,81 +354,7 @@ function getAllKeys() {
   }));
 }
 
-const LEGACY_TIER_RENAME = { IRON: 'FREE', SILVER: 'VIP', GOLD: 'PRO', DIAMOND: 'MAX' };
-function normalizeTier(tier) {
-  const t = String(tier || 'FREE').toUpperCase();
-  return LEGACY_TIER_RENAME[t] ?? t;
-}
-
-function migrateFromJson(jsonPath) {
-  if (!fs.existsSync(jsonPath)) return;
-  if (userCache.size > 0) { console.log('[DB] Кэш не пустой, пропускаем миграцию JSON'); return; }
-  console.log('[DB] Мигрируем users.json → SQLite...');
-  let raw;
-  try { raw = JSON.parse(fs.readFileSync(jsonPath, 'utf8')); }
-  catch (e) { console.error('[DB] Не удалось прочитать users.json:', e.message); return; }
-  const insertMany = db.transaction((users) => {
-    for (const u of users) {
-      try {
-        saveUser({
-          email: u.email, password: u.password, hwid: u.hwid,
-          tier: normalizeTier(u.tier),
-          last_cycle_start: u.last_cycle_start || Date.now(),
-          activations_this_cycle: u.activations_this_cycle || 0,
-          extra_activations: u.extra_activations || 0,
-          exp_date: u.exp_date ?? null,
-          referral_code: u.referral_code ?? null,
-          referred_by: u.referred_by ?? null,
-          secret_word_hash: u.secret_word_hash ?? null,
-          email_verified: u.email_verified ?? 0,
-          verify_code: null, verify_code_exp: null,
-          reset_code: null, reset_code_exp: null,
-        });
-      } catch (e) { console.warn(`[DB] Пропущен пользователь ${u.email}: ${e.message}`); }
-    }
-  });
-  insertMany(raw);
-  fs.renameSync(jsonPath, jsonPath + '.bak');
-  console.log(`[DB] Миграция завершена. ${userCache.size} пользователей.`);
-}
-
-function migrateKeysFromJson(jsonPath) {
-  if (!fs.existsSync(jsonPath)) return;
-  console.log('[DB] Мигрируем keys.json → SQLite...');
-  let raw;
-  try { raw = JSON.parse(fs.readFileSync(jsonPath, 'utf8')); }
-  catch (e) { console.error('[DB] Не удалось прочитать keys.json:', e.message); return; }
-  if (!Array.isArray(raw)) { console.error('[DB] keys.json не является массивом'); return; }
-  const insertMany = db.transaction((keys) => {
-    let imported = 0;
-    for (const k of keys) {
-      try {
-        const code = String(k.code || '').trim().toUpperCase();
-        if (!code) continue;
-        stmtUpsertKey.run({
-          code, type: k.type || 'tier_upgrade',
-          reward_type: k.reward_type ?? null, tier: k.tier ? normalizeTier(k.tier) : null,
-          cycles: k.cycles ?? 1, used: k.used ? 1 : 0,
-          used_by: JSON.stringify(Array.isArray(k.used_by) ? k.used_by : []),
-          source: k.source ?? 'funpay',
-        });
-        imported++;
-      } catch (e) { console.warn(`[DB] Ключ пропущен (${k.code}): ${e.message}`); }
-    }
-    console.log(`[DB] Миграция ключей завершена: ${imported} ключей`);
-  });
-  insertMany(raw);
-  fs.renameSync(jsonPath, jsonPath + '.bak');
-}
-
-function init(jsonMigrationPath) {
-  if (jsonMigrationPath) migrateFromJson(jsonMigrationPath);
-  if (jsonMigrationPath) {
-    const keysJsonPath = path.join(path.dirname(jsonMigrationPath), 'keys.json');
-    migrateKeysFromJson(keysJsonPath);
-  }
-  _loadCache();
-}
+function init() { _loadCache(); }
 
 function recordGameActivation(gameId, gameName) {
   db.prepare(`
@@ -522,21 +448,23 @@ const stmtUpsertLoginFail = db.prepare(`
 `);
 const stmtDeleteLoginFail = db.prepare('DELETE FROM login_fails WHERE email = ?');
 
-function loginLocked(email) {
-  const r = stmtGetLoginFail.get(email);
-  return !!(r && r.until > Date.now());
+// Keyed by `${email}|${ip}`, so a stranger can't lock someone out of their own
+// account. `until` is the lock's end while count = 0, otherwise the end of the
+// window the failures count in: old typos stop counting after it.
+function loginLocked(key) {
+  const r = stmtGetLoginFail.get(key);
+  return !!(r && r.count === 0 && r.until > Date.now());
 }
-function noteLoginFail(email, max = 8, lockMs = 15 * 60 * 1000) {
-  const r = stmtGetLoginFail.get(email) || { count: 0, until: 0 };
-  let count = r.count + 1;
-  let until = r.until;
-  if (count >= max) { until = Date.now() + lockMs; count = 0; }
-  stmtUpsertLoginFail.run({ email, count, until });
+function noteLoginFail(key, max = 8, windowMs = 15 * 60 * 1000) {
+  const now = Date.now();
+  const r = stmtGetLoginFail.get(key);
+  let count = r && r.until > now ? r.count + 1 : 1;
+  const until = now + windowMs;
+  if (count >= max) count = 0;
+  stmtUpsertLoginFail.run({ email: key, count, until });
 }
-function clearLoginFail(email) { stmtDeleteLoginFail.run(email); }
-// Expired lockouts only: a live counter (count > 0) must survive, or the
-// prune itself would reset the 8-try budget every interval.
-const stmtPruneLoginFails = db.prepare('DELETE FROM login_fails WHERE count = 0 AND until < ?');
+function clearLoginFail(key) { stmtDeleteLoginFail.run(key); }
+const stmtPruneLoginFails = db.prepare('DELETE FROM login_fails WHERE until < ?');
 function pruneLoginFails() { stmtPruneLoginFails.run(Date.now()); }
 
 const stmtGetCodeFail    = db.prepare('SELECT count FROM code_fails WHERE email = ?');
