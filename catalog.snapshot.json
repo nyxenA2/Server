@@ -240,5 +240,13 @@
   {"id":"2918410","name":"Tower of Mask","category":"standard","online":false,"depots":[{"id":"2918411","manifest":"5381680575875137586"}]},
   {"id":"2913040","name":"Back","category":"standard","online":false,"depots":[{"id":"2913041","manifest":"738872443544370616"},{"id":"2913042","manifest":"1137915490670272787"},{"id":"2913043","manifest":"2805545767049226913"}]},
   {"id":"1249780","name":"Iron Disco","category":"adult","online":false,"depots":[{"id":"1249781","manifest":"5428317920372978173"},{"id":"1660760","manifest":"3962194987318580050"}]},
-  {"id":"879510","name":"Lucy Got Problems","category":"adult","online":false,"depots":[{"id":"879511","manifest":"8601435930082527378"},{"id":"956490","manifest":"5462405667196405652"},{"id":"1436850","manifest":"2148812591333430329"}]}
+  {"id":"879510","name":"Lucy Got Problems","category":"adult","online":false,"depots":[{"id":"879511","manifest":"8601435930082527378"},{"id":"956490","manifest":"5462405667196405652"},{"id":"1436850","manifest":"2148812591333430329"}]},
+  {"id":"2506580","name":"Gearbits","category":"standard","online":false,"depots":[{"id":"2506581","manifest":"250786487334826710"},{"id":"2506582","manifest":"4326655577521290214"},{"id":"2506583","manifest":"4195040953554063950"}]},
+  {"id":"2506480","name":"Clue/Cluedo","category":"standard","online":false,"depots":[{"id":"2506481","manifest":"1424853568127035616"}]},
+  {"id":"2507980","name":"Meta Ghost: Breaking Show","category":"unique","online":false,"depots":[{"id":"2507981","manifest":"4883208348078044676"}]},
+  {"id":"2506110","name":"The Guest","category":"standard","online":false,"depots":[{"id":"2506111","manifest":"2725085903884960978"}]},
+  {"id":"2510130","name":"Auto Sale Life","category":"standard","online":false,"depots":[{"id":"2510131","manifest":"4085674284350888704"}]},
+  {"id":"1189070","name":"Slimy Sextet","category":"adult","online":false,"depots":[{"id":"1189071","manifest":"3887977845941525179"},{"id":"1189072","manifest":"1296395809299813895"},{"id":"1189073","manifest":"8700692569467000154"}]},
+  {"id":"1770210","name":"Price of Power","category":"adult","online":false,"depots":[{"id":"1770211","manifest":"3658039711217428180"}]},
+  {"id":"699130","name":"World War Z","category":"unique","online":false,"depots":[{"id":"699131","manifest":"4637816073556083019"}]}
 ]}
