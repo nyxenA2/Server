@@ -7,7 +7,8 @@ const crypto = require('crypto');
 const { DOWNLOAD_TOKEN_KEY, storagePath } = require('../lib/config');
 const { requireAuth, deviceMatches, freshUser } = require('../lib/auth');
 const { inUseElsewhere } = require('../lib/sessions');
-const { downloadTokenLimiter } = require('../lib/limiters');
+const { downloadTokenLimiter, gameLookupLimiter, gameRequestLimiter } = require('../lib/limiters');
+const { lookup, addGame } = require('../lib/mhImport');
 const { catalog, userCanDownloadApp, withDescs } = require('../lib/catalog');
 
 const router = express.Router();
@@ -77,6 +78,28 @@ router.get('/api/exclusive-games', (req, res) => {
   res.json({ games: listOf(req, catalog.exclusiveGames), canDownload: ['MAX'].includes(user.tier), userTier: user.tier });
 });
 
+
+// Games ManifestHub has but our catalog doesn't: search by title/appid, add one on request.
+router.get('/api/games/lookup', gameLookupLimiter, async (req, res) => {
+  if (!requireAuth(req, res)) return;
+  try {
+    res.json({ games: await lookup(req.query.q ?? '') });
+  } catch (e) {
+    res.status(502).json({ error: 'Search is unavailable, try later' });
+  }
+});
+
+router.post('/api/games/request', gameRequestLimiter, async (req, res) => {
+  if (!requireAuth(req, res)) return;
+  const appId = String(req.body?.appId ?? '');
+  if (!/^\d{1,10}$/.test(appId)) return res.status(400).json({ error: 'Invalid appId' });
+  try {
+    res.json(await addGame(appId));
+  } catch (e) {
+    if (!e.status) console.error('[GAME-REQUEST]', appId, e);
+    res.status(e.status ?? 502).json({ error: e.status ? e.message : 'Could not add the game, try later' });
+  }
+});
 
 router.post('/api/download-token', downloadTokenLimiter, (req, res) => {
   const user = requireAuth(req, res);
