@@ -90,6 +90,13 @@ try {
   await sleep(200);
   assert.equal(evB.got.filter((e) => e.type === 'room').at(-1).room.mode, 'game');
 
+  // each member reports its own network state; the others see it in the room view
+  assert.equal((await call('POST', '/api/rooms/net', b, { state: 'broken' })).status, 400);
+  assert.equal((await call('POST', '/api/rooms/net', c, { state: 'ready' })).status, 409); // c not in a room
+  assert.equal((await call('POST', '/api/rooms/net', b, { state: 'adapter' })).body.room.net.Nickb, 'adapter');
+  await sleep(200);
+  assert.equal(evA.got.filter((e) => e.type === 'room').at(-1).room.net.Nickb, 'adapter');
+
   // host-only "start the game for everyone", pushed to members
   assert.equal((await call('POST', '/api/rooms/launch', b)).status, 403);
   assert.equal((await call('POST', '/api/rooms/launch', c)).status, 409);
