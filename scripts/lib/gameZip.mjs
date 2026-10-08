@@ -1,7 +1,4 @@
-// Shared by scripts/add-game.mjs (CLI, one game at a time) and
-// scripts/game-adder (the desktop batch tool) — parsing/validating a bot
-// zip and writing it into the catalog database is identical either way, only how many
-// times it's called and where the input comes from differs.
+// Shared by add-game.mjs and game-adder: parse a bot zip and write it into the catalog.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, copyFileSync } from 'node:fs';
@@ -22,19 +19,11 @@ export const CATEGORY_ARRAY = {
 const SERVER_DIR = join(import.meta.dirname, '..', '..');
 export const STORAGE_LUA_DIR = join(import.meta.dirname, '..', '..', 'storage', 'lua');
 export const STORAGE_MANIFEST_DIR = join(import.meta.dirname, '..', '..', 'storage', 'manifests');
-// Capitalization matches the real VPS layout (server.js's fileGate/
-// rewriteOnlineUrlForExclusive) — "Online" for the regular online-fix
-// content every tier gets, "exclusive" (lowercase, on purpose, matches
-// games.js's own category name) for MAX-only addon content.
+// Matches VPS layout: "Online" for online-fix, lowercase "exclusive" for MAX-only addon.
 export const STORAGE_ONLINE_DIR = join(import.meta.dirname, '..', '..', 'storage', 'Online');
 export const STORAGE_EXCLUSIVE_DIR = join(import.meta.dirname, '..', '..', 'storage', 'exclusive');
 
-/// Extracts a bot .zip into a scratch temp dir and parses it: appid from the
-/// lone .lua's filename, depots from `<depotId>_<manifestId>.manifest`
-/// filenames, cross-checked against the .lua's own addappid()/
-/// setManifestid() calls. Caller must delete the returned `extractDir` when
-/// done with `luaFile`/`manifestFiles` (kept around so the caller can stage
-/// them into storage/ after the human confirms the entry).
+// Extract a bot .zip to a temp dir and parse it: appid from the .lua name, depots from manifest names, cross-checked against the .lua. Caller deletes `extractDir`.
 export function extractAndParseZip(zipPath) {
   const extractDir = mkdtempSync(join(tmpdir(), 'nova-add-game-'));
   execFileSync('powershell.exe', [
@@ -82,24 +71,16 @@ export function extractAndParseZip(zipPath) {
   return { extractDir, appId, luaFile, manifestFiles, depots, warnings };
 }
 
-// Steam content_descriptors ids that mean explicit sexual content
-// (3 = Adult Only Sexual Content, 4 = Frequent Nudity or Sexual Content).
-// 1 ("Some Nudity") is deliberately left out — that's The Witcher, not hentai.
+// Steam content_descriptors for explicit content: 3 Adult Only, 4 Frequent Nudity. Not 1 ("Some Nudity").
 const ADULT_DESCRIPTORS = [3, 4];
-// Anti-tamper protection that makes a game "exclusive", matched
-// case-insensitively against PCGamingWiki DRM notes and Steam's drm_notice.
+// Anti-tamper that makes a game exclusive (PCGamingWiki notes, drm_notice), case-insensitive.
 const EXCLUSIVE_PROTECTION = ['Denuvo', 'VMProtect', 'Arxan', 'Themida'];
-// Developers/publishers whose games are always exclusive, overriding every
-// other rule (18+, price, missing price). Substring match, case-insensitive.
+// Always-exclusive developers/publishers; substring, case-insensitive.
 const ALWAYS_EXCLUSIVE_STUDIOS = ['Rockstar'];
-// Full (pre-discount) USD price at or below which a game is standard, in cents.
+// Full USD price (cents) at or below which a game is standard.
 const STANDARD_MAX_CENTS = 1499;
 
-/// Picks a section from a Steam appdetails `data` object plus the anti-tamper
-/// names currently on the game (`protection`, from fetchProtection). First
-/// match wins: always-exclusive studio > adult > exclusive (protection only — never price) >
-/// standard (free or <= $14.99) > unique. Returns { category, reason };
-/// category null when Steam gave nothing to decide on (delisted/unreleased).
+// Pick a section from appdetails data + protection names. First match: exclusive studio > adult > exclusive (protection only) > standard (free or <= $14.99) > unique. Returns { category, reason }; category null when Steam gave nothing.
 export function classifyGame(data, protection = []) {
   if (!data) return { category: null, reason: 'нет данных Steam' };
   const studio = [...(data.developers ?? []), ...(data.publishers ?? [])].find((name) =>
@@ -121,10 +102,7 @@ export function classifyGame(data, protection = []) {
     : { category: 'unique', reason: `цена ${price}, защиты нет` };
 }
 
-/// Anti-tamper currently on the game per PCGamingWiki (Steam's drm_notice is
-/// often missing — Hogwarts Legacy has it, plenty of Denuvo games don't).
-/// Lines saying the DRM was removed are skipped: RE4 dropped Denuvo in 2026.
-/// [] when the game has no wiki page or the wiki is unreachable.
+// Anti-tamper per PCGamingWiki (drm_notice is often missing); skips lines saying DRM was removed. [] without a wiki page.
 export async function fetchProtection(appId) {
   const headers = { 'User-Agent': 'NovaGameAdder/1.0' };
   try {
@@ -145,7 +123,7 @@ export async function fetchProtection(appId) {
   }
 }
 
-/// Steam appdetails + PCGamingWiki → { name, category, reason }. cc=us so prices are USD.
+// Steam appdetails + PCGamingWiki -> { name, category, reason } (cc=us, USD).
 export async function fetchSteamInfo(appId) {
   const [json, protection] = await Promise.all([
     fetch(`https://store.steampowered.com/api/appdetails?appids=${appId}&cc=us`).then((r) => r.json()).catch(() => null),
@@ -155,10 +133,7 @@ export async function fetchSteamInfo(appId) {
   return { name: data?.name ?? null, ...classifyGame(data, protection) };
 }
 
-// The catalog lives in the server's SQLite file (tables games + game_depots,
-// lib/gamesStore.js). On the VPS that is the live database (WAL, so the server
-// keeps running while a script writes); on a dev machine it is the local one,
-// which the first call fills from games.js / catalog.snapshot.json.
+// Catalog lives in the server's SQLite (WAL, safe while the server runs); dev machine fills it from games.js / catalog.snapshot.json.
 let catalogDb;
 function db() {
   if (catalogDb) return catalogDb;
@@ -175,27 +150,22 @@ function db() {
   return catalogDb;
 }
 
-/// { standardGames, uniqueGames, adultGames, exclusiveGames } read fresh every
-/// time: a batch run adding several games in one sitting needs each check to
-/// see the ones added earlier in the same batch.
+// Category lists read fresh each call: a batch must see games added earlier.
 export function loadGamesData() {
   return store.byCategory(store.listAll(db()));
 }
 
-/// Every game as a flat list in catalog order (what catalog.snapshot.json holds).
+// Flat list in catalog order (snapshot content).
 export function listGames() {
   return store.listAll(db());
 }
 
-/// The catalog as catalog.snapshot.json text (one game per line).
+// Catalog as snapshot text, one game per line.
 export function catalogSnapshot() {
   return store.snapshotText(store.listAll(db()));
 }
 
-/// { dupeGame } if appId is already listed anywhere; { collisions: [...] }
-/// for any depot id already owned by a different game (shared depots are
-/// real — e.g. GTA V/RDR2 — so this is a warning the caller can override,
-/// not an automatic reject).
+// { dupeGame } if appId is listed; { collisions } for depots owned by another game (shared depots are real: warning, not reject).
 export function checkConflicts(appId, depots, gamesData) {
   const everyGame = [...gamesData.standardGames, ...gamesData.uniqueGames, ...gamesData.adultGames, ...gamesData.exclusiveGames];
   const dupeGame = everyGame.find((g) => g.id === appId) ?? null;
@@ -207,26 +177,21 @@ export function checkConflicts(appId, depots, gamesData) {
   return { dupeGame, collisions };
 }
 
-/// Appends a game to the catalog (throws if the appid is already there).
+// Append a game; throws if the appid exists.
 export function insertGameEntry(category, entry) {
   if (!CATEGORY_ARRAY[category]) throw new Error(`unknown category: ${category}`);
   store.insert(db(), { ...entry, category });
 }
 
-/// Rewrites one game. `fn` gets a copy and returns the new entry, or null to
-/// remove the game. Same category keeps the position; a new category moves it
-/// to the end of the list. Returns the previous entry.
+// Rewrite a game: fn gets a copy, returns the entry or null to remove. Same category keeps position.
 export function editGameEntry(id, fn) {
   return store.edit(db(), String(id), fn);
 }
 
-/// Games removed from the catalog on the VPS (Discord admin panel), so Game
-/// Adder's deploy merge doesn't resurrect them from a stale local catalog.
+// Games removed on the VPS, so Game Adder's merge doesn't resurrect them.
 export const REMOVED_GAMES_PATH = join(import.meta.dirname, '..', '..', 'games-removed.json');
 
-/// Copies the parsed archive's .lua/.manifest files into the local
-/// storage/ staging mirror (gitignored — real game content, not repo
-/// material) — same layout the VPS's STORAGE_DIR expects.
+// Copy parsed .lua/.manifest files into the gitignored local storage/ staging mirror.
 export function stageFiles(extractDir, luaFile, manifestFiles) {
   mkdirSync(STORAGE_LUA_DIR, { recursive: true });
   mkdirSync(STORAGE_MANIFEST_DIR, { recursive: true });
@@ -238,18 +203,8 @@ export function cleanupExtractDir(extractDir) {
   rmSync(extractDir, { recursive: true, force: true });
 }
 
-/// Extracts a .zip or .rar of online/addon content straight into
-/// storage/Online/<appId>/ (or storage/exclusive/<appId>/ for an exclusive-
-/// category game — see server.js's rewriteOnlineUrlForExclusive for why
-/// that split exists). Whatever structure the archive contains lands
-/// exactly as-is under <appId>/ — no flattening/guessing about a wrapper
-/// folder, since there's no fixed convention for these like there is for
-/// the bot's lua/manifest zips.
-///
-/// .zip via PowerShell's Expand-Archive (same as everywhere else in this
-/// codebase, no dependency). .rar via WinRAR's bundled UnRAR.exe — real
-/// unrar support needs an external tool either way (Node/PowerShell have
-/// none built in); this is the one already installed on this machine.
+// Extract a .zip/.rar of online/addon content as-is into storage/Online/<appId>/ (storage/exclusive/<appId>/ for exclusive).
+// .zip via PowerShell Expand-Archive; .rar via WinRAR's UnRAR.exe (no built-in alternative).
 export function extractOnlineContent(archivePath, appId, category) {
   const destRoot = category === 'exclusive' ? STORAGE_EXCLUSIVE_DIR : STORAGE_ONLINE_DIR;
   const destDir = join(destRoot, appId);
@@ -268,8 +223,7 @@ export function extractOnlineContent(archivePath, appId, category) {
     ];
     const unrar = unrarPaths.find(existsSync);
     if (!unrar) throw new Error('UnRAR.exe not found (WinRAR not installed) — can\'t extract .rar');
-    // x = extract with full paths, -o+ = overwrite without prompting,
-    // -y = assume yes to any other prompt (never wait on stdin).
+    // x = extract with paths, -o+ overwrite, -y never wait on stdin.
     execFileSync(unrar, ['x', '-o+', '-y', archivePath, destDir + '\\']);
   } else {
     throw new Error(`unsupported archive type (need .zip or .rar): ${archivePath}`);

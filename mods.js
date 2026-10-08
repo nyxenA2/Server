@@ -1,8 +1,7 @@
 'use strict';
 
-// Mods page in the launcher (GET /api/mods). appId = Steam app id (poster art);
-// coop = the friends.js COOP_GAMES id when the launcher has invite controls for it.
-// description/guide are shown under "Подробнее"; edit here + restart (or /api/admin/reload-games).
+// Mods page (GET /api/mods): appId = Steam id; coop = friends.js COOP_GAMES id.
+// Edit + restart (or /api/admin/reload-games).
 const mods = [
   {
     id: 're2r-coop',

@@ -1,37 +1,5 @@
-// One-command deploy to the VPS. The VPS is the source of truth for the
-// catalog: it lives in the VPS database and is edited there by Game Adder / the
-// bot's /add, so it is never uploaded; after a server deploy its current state
-// is written to catalog.snapshot.json (commit it: history of catalog changes).
-//
-//   node scripts/deploy.mjs                  server only
-//   node scripts/deploy.mjs --bot            server + Discord bot
-//   node scripts/deploy.mjs --site           server + website (next build + upload)
-//   node scripts/deploy.mjs --no-server ...  skip the server (e.g. --no-server --site)
-//   node scripts/deploy.mjs --dry ...        build the tarballs, print the remote script, touch nothing
-//   --skip-tests   don't run the local self-tests first (emergencies only)
-//   --dirty        deploy although a repo has uncommitted changes (recorded in /api/health)
-//   --yes          don't ask before cutting open lobbies off
-//
-// What happens:
-//   1. Locally: the self-tests (server: api/friends/rooms/schema/mirror-check;
-//      bot: node --check), a check that each repo is committed (or --dirty),
-//      the site build. Any failure stops here, nothing on the VPS changed.
-//   2. VPS pre-check (server only): /api/health of the running build — how
-//      many lobbies and online players the restart will cut off; asks first if
-//      lobbies are open (they live in memory only).
-//   3. One tarball per part, unpacked into a staging dir, syntax-checked there,
-//      then copied over the live files (each replaced set goes into
-//      .bak-<ts>.tgz, newest 3 kept; files no longer in the repo are removed
-//      from lib/ routes/ commands/). Before the server restart the database
-//      gets a snapshot (backups/pre-deploy-<ts>.db, newest 5 kept).
-//   4. Health: the server must answer /api/health {ok:true} with this
-//      deploy's timestamp within ~20 s, the bot must stay "online" in pm2. If not, that
-//      part's files come back from .bak and it restarts — an automatic
-//      rollback. The database is NOT rolled back (migrations only add, older
-//      code runs on a newer schema); the snapshot is there for a manual restore.
-// SSH access comes from lib/vps.mjs (DPAPI-saved passphrase, temporary key
-// copy deleted at the end). Every ssh/scp costs a full handshake (~2-5 s): the
-// deploy uses 4 connections at most.
+// One-command deploy to the VPS. The VPS owns the catalog (never uploaded); its state is written to catalog.snapshot.json after a server deploy.
+//   node scripts/deploy.mjs [--bot] [--site] [--no-server] [--dry] [--skip-tests] [--dirty] [--yes]
 import { execFileSync, execSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -50,8 +18,7 @@ const SITE_ROOT = path.join(ROOT, '..', 'NovaWebsite');
 const VERSION_FILE = 'deploy-version.json'; // gitignored, written per deploy
 const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'mods.js', 'scripts/catalog-cli.mjs', 'scripts/lib/gameZip.mjs', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js', VERSION_FILE];
 const BOT_CODE = ['index.js', 'deploy-commands.js', 'package.json', 'package-lock.json', 'knowledge.md', 'commands', 'lib'];
-// Folders whose files are fully owned by the repo: anything there that the new
-// tarball doesn't carry is a deleted file and goes.
+// Repo-owned folders: files missing from the new tarball are deleted.
 const SERVER_OWNED = ['lib', 'routes'];
 const BOT_OWNED = ['commands', 'lib'];
 
@@ -68,8 +35,7 @@ const tmp = mkdtempSync(path.join(os.tmpdir(), 'nova-deploy-'));
 let vps = null; // not opened for --dry: no key, no connection
 const ssh = (cmd) => vps.ssh(cmd);
 const scp = (a) => vps.scp(a);
-// tar to stdout with cwd set, so neither GNU tar (reads "C:" as a remote
-// host) nor Windows' bsdtar ever sees an absolute Windows path.
+// tar to stdout with cwd set: no absolute Windows path reaches tar.
 const pack = (cwd, files, name) => {
   const out = path.join(tmp, `${tag}-${name}.tgz`);
   writeFileSync(out, execFileSync('tar', ['-cz', ...files], { cwd, maxBuffer: 1 << 30 }));
@@ -191,8 +157,7 @@ try {
     );
   }
 
-  // Website: static export, swapped in with --delete so stale hashed chunks
-  // from older builds don't pile up.
+  // Static export, swapped in with --delete to drop stale chunks.
   if (doSite) {
     steps.push(
       `mkdir site && tar xzf ${tag}-site.tgz -C site --no-same-owner && chmod -R a+rX site`,

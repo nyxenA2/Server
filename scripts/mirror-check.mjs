@@ -1,6 +1,4 @@
-// The launcher mirrors a few server constants (UI hints; the server enforces).
-// Fails if they drift. Needs the NovaLauncher checkout next to Server/.
-//   node scripts/mirror-check.mjs
+// Fails if launcher-mirrored server constants drift. Needs NovaLauncher next to Server/. node scripts/mirror-check.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -13,7 +11,7 @@ const model = read('../../NovaLauncher/src/pages/games/model.ts');
 const shop = read('../routes/shop.js');
 const catalog = read('../lib/catalog.js');
 
-// `const NAME ... = { A: 1, B: 2 };` -> {A:1,B:2}; keys may be quoted or [EXPR]
+// `const NAME = { A: 1, B: 2 };` -> {A:1,B:2}; keys may be quoted or [EXPR]
 function obj(src, name) {
   const m = src.match(new RegExp(String.raw`${name}[^=]*=\s*\{([\s\S]*?)\n\};`));
   assert.ok(m, `${name} not found`);
@@ -31,7 +29,7 @@ assert.deepEqual(obj(model, 'TIER_RANK'), TIER_RANK, 'TIER_RANK drift');
 assert.deepEqual(rentals(model), rentals(shop), 'RENTAL_PRICES drift');
 assert.equal(model.match(/FOREVER_AT = (\d+)/)[1], shop.match(/FOREVER_AT = (\d+)/)[1], 'FOREVER_AT drift');
 
-// section -> min tier: server minRankForApp order exclusive=MAX unique=PRO adult=VIP
+// Section min tier: exclusive=MAX unique=PRO adult=VIP (minRankForApp).
 const minTier = { exclusive: 'MAX', unique: 'PRO', adult: 'VIP', standard: 'FREE' };
 for (const [section, tier] of Object.entries(minTier)) {
   assert.ok(new RegExp(String.raw`${section}:\s*'${tier}'`).test(model), `SECTION_MIN_TIER ${section}`);

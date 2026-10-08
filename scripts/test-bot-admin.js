@@ -1,6 +1,5 @@
 'use strict';
-// Self-check for the Discord admin panel routes (/api/bot-admin/*) on a
-// throwaway DB: `node scripts/test-bot-admin.js`. Spawns its own server.
+// Self-check for /api/bot-admin/* on a throwaway DB: node scripts/test-bot-admin.js
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -80,7 +79,7 @@ const call = (p, body, secret = env.BOT_ADMIN_SECRET) => fetch(BASE + p, {
     assert.equal(r.data.key.type, 'multi_use');
     assert.equal(r.data.key.reward_type, 'tier_upgrade');
 
-    // Windows reinstall: a verified account is stuck until an admin unbinds it.
+    // Windows reinstall: stuck until an admin unbinds.
     const login = (hwid) => fetch(`http://127.0.0.1:${env.PORT}/api/login`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: 'moved@test.io', password: 'pw', hwid }),

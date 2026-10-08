@@ -1,8 +1,6 @@
-// Reads and writes the game catalog (SQLite, see lib/gamesStore.js) of the
-// machine it runs on. Game Adder and deploy.mjs run it on the VPS over ssh.
-//   node scripts/catalog-cli.mjs export          catalog.snapshot.json text on stdout
-//   node scripts/catalog-cli.mjs add < games.json  appends the games (JSON array) whose
-//                                                 appid is not in the catalog yet; prints {"added":[ids]}
+// Read/write this machine's game catalog (gamesStore.js); Game Adder and deploy.mjs run it over ssh.
+//   export            catalog.snapshot.json text on stdout
+//   add < games.json  append games not yet in the catalog; prints {"added":[ids]}
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { insertGameEntry, listGames } from './lib/gameZip.mjs';

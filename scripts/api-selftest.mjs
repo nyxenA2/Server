@@ -1,12 +1,6 @@
-// End-to-end check of the HTTP API against a throwaway DB and storage dir in
-// the OS temp folder (never touches grim.db). It spawns server.js with test
-// secrets, so the real .env's SMTP/GGsel credentials are never used: codes the
-// server would e-mail are read from its DEBUG_CODES log lines instead.
-//   node scripts/api-selftest.mjs
-// Covers accounts, e-mail verification, keys, rentals, quotas, profile,
-// referrals and payouts, the Discord bot and bot-admin routes, admin routes,
-// the updater manifest and gated file downloads. Friends/rooms have their own
-// selftests.
+// End-to-end HTTP API check on a throwaway DB (never grim.db): node scripts/api-selftest.mjs
+// Spawns server.js with test secrets; emailed codes are read from DEBUG_CODES log lines.
+// Friends and rooms have their own selftests.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -16,7 +10,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const SERVER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-// The test server's empty database imports the same catalog (see migrations.js).
+// Test DB imports the same catalog (migrations.js).
 const exclusiveGames = createRequire(import.meta.url)('../lib/gamesStore.js').readLegacy(SERVER_DIR).filter((g) => g.category === 'exclusive');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-api-selftest-'));
 const STORAGE = path.join(tmp, 'storage');
@@ -26,7 +20,7 @@ const ADMIN = { 'x-admin-secret': SECRETS.ADMIN_SECRET };
 const DISCORD = { 'x-discord-bot-secret': SECRETS.DISCORD_BOT_SECRET };
 const BOT = { 'x-bot-admin-secret': SECRETS.BOT_ADMIN_SECRET, 'x-bot-admin-actor': 'selftest' };
 
-// The server writes these next to itself; keep what was there and restore it.
+// Restore what the server writes next to itself.
 const MANIFEST = path.join(SERVER_DIR, 'update-manifest.json');
 const manifestBefore = fs.existsSync(MANIFEST) ? fs.readFileSync(MANIFEST) : null;
 
@@ -43,9 +37,7 @@ srv.stdout.on('data', (d) => (log += d));
 srv.stderr.on('data', (d) => (log += d));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// The server trusts one proxy hop, so a distinct X-Forwarded-For per section gives
-// each its own rate-limit bucket (the limits are per client IP and the sections
-// together would exceed them from a single address).
+// One proxy hop: distinct X-Forwarded-For per section gives its own rate-limit bucket.
 let clientIp = '10.0.0.1', ipCounter = 1;
 async function call(method, p, { token, body, headers, raw } = {}) {
   const r = await fetch(B + p, {
@@ -71,7 +63,7 @@ const ok = (name) => { n++; console.log(`  ok  ${name}`); };
 const section = (name) => { clientIp = `10.0.0.${++ipCounter}`; console.log(`\n${name}`); };
 
 const cleanup = async () => {
-  // The server holds the SQLite file open: wait for it to exit before deleting the folder.
+  // Wait for the server to exit before deleting the SQLite folder.
   const exited = new Promise((r) => srv.once('exit', r));
   srv.kill();
   await Promise.race([exited, sleep(5000)]);
@@ -107,6 +99,10 @@ try {
   assert.equal((await call('GET', '/api/user-status')).status, 401); ok('status needs a token');
   let st = (await call('GET', '/api/user-status', { token: A })).body;
   assert.equal(st.tier, 'FREE'); assert.equal(st.email_verified, false); ok('fresh account is FREE, unverified');
+  assert.equal(st.base_limit, 1); ok('status carries the tier quota');
+  const shop = (await call('GET', '/api/shop')).body;
+  assert.equal(shop.prices.tiers.MAX[30], 449); assert.deepEqual(shop.prices.sapphire_packs, [100, 250, 500]);
+  assert.equal(shop.prices.limits.MAX, 5); assert.equal(shop.prices.referral_rate, 0.55); ok('the shop serves prices, packs, quotas and the referral rate');
   assert.equal((await call('POST', '/api/login', { raw: '{bad' })).status, 400); ok('malformed JSON is a 400');
 
   section('e-mail verification and referrals');
@@ -179,8 +175,7 @@ try {
   assert.equal((await call('POST', '/api/rent-game', { token: free, body: { section: 'adult', days: 14, game_id: adultId } })).status, 403); ok('rent needs a verified e-mail');
 
   section('activation quota');
-  // The slot is spent by the first .lua download of a game (routes/files.js),
-  // not by the advisory confirm-activation call.
+  // Slot is spent by the first .lua download (files.js).
   const gid = games[0].id;
   const luaOf = (id) => `/storage/lua/${id}.lua`;
   fs.mkdirSync(path.join(STORAGE, 'lua'), { recursive: true });
@@ -372,8 +367,7 @@ try {
   const escaped = await call('GET', `/storage/..%2f..%2fserver.js`, { token: free, headers: dev });
   assert.ok(!escaped.text.includes('require('), 'a path left the storage root'); ok('traversal cannot leave the storage root');
 
-  // MAX-only addon files: reachable only as /storage/Online/<id>/… after the tier check,
-  // never by naming the exclusive/ folder directly.
+  // MAX-only addon files: only via /storage/Online/<id>/… after the tier check.
   const exclusiveId = String(exclusiveGames[0].id);
   fs.mkdirSync(path.join(STORAGE, 'exclusive', exclusiveId), { recursive: true });
   fs.writeFileSync(path.join(STORAGE, 'exclusive', exclusiveId, 'x.bin'), 'EXCL');

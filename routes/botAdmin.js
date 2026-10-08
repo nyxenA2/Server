@@ -1,5 +1,5 @@
 'use strict';
-// Discord admin panel (x-bot-admin-secret): accounts, promo codes, games, announcements.
+// Discord admin panel (x-bot-admin-secret).
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
@@ -59,9 +59,7 @@ router.post('/api/bot-admin/user/revoke', (req, res) => {
   res.json(botAdminCard(db.saveUser({ ...user, token_version: (user.token_version ?? 0) + 1 })));
 });
 
-// Frees every hardware binding (new PC, Windows reinstall): the old
-// MachineGuid one and all launcher devices; the next login adds the PC it
-// runs on. Tokens of the removed devices die in tokenStillValid.
+// Free all hardware bindings and devices; next login binds the current PC.
 router.post('/api/bot-admin/user/unbind-hwid', (req, res) => {
   const user = botAdminUser(req, res);
   if (!user) return;
@@ -69,7 +67,7 @@ router.post('/api/bot-admin/user/unbind-hwid', (req, res) => {
   res.json(botAdminCard(db.rebindHwid(user.email, `unbound:${user.email}`)));
 });
 
-// Beta channel (launcher updates before everyone else). No `enabled` = toggle.
+// Beta channel; no `enabled` = toggle.
 router.post('/api/bot-admin/user/beta', (req, res) => {
   const user = botAdminUser(req, res);
   if (!user) return;
@@ -113,8 +111,7 @@ router.post('/api/bot-admin/user/delete', (req, res) => {
   res.json({ success: true, email: user.email, backup: path.basename(file) });
 });
 
-// Promo code with a random, unguessable code. Sapphire keys made here are
-// source 'admin' (comp), so they never pay a referral commission.
+// Random promo code; sapphire keys are source 'admin' (no commission).
 router.post('/api/bot-admin/promo', (req, res) => {
   const { reward, tier, amount, multi } = req.body || {};
   const n = Number(amount);
@@ -146,14 +143,10 @@ router.post('/api/bot-admin/promo', (req, res) => {
 
 // Everyone with unpaid referral commission, biggest balance first.
 router.get('/api/bot-admin/earners', (_req, res) => {
-  const earners = db.getAllUsers().filter((u) => u.referral_code).map((u) => ({
-    email: u.email,
-    referral_code: u.referral_code,
-    referred: db.countReferralUsers(u.referral_code),
-    earned: db.getReferralEarnings(u.email),
-    balance: db.getReferralEarnings(u.email) - db.getReferralPaid(u.email),
+  const earners = db.getEarners().map((u) => ({
+    ...u,
     shared_ip_buyers: new Set(db.getReferralPayouts(u.email).map((r) => r.referred_email).filter((e) => db.sharedIps(u.email, e).length)).size,
-  })).filter((u) => u.balance > 0).sort((a, b) => b.balance - a.balance);
+  }));
   res.json({ earners });
 });
 
@@ -165,8 +158,7 @@ function payoutsView(user) {
     total,
     paid,
     balance: total - paid,
-    // shared_ip: the buyer has logged in from an IP this referrer also used —
-    // likely the referrer's own second account (55% cashback on itself).
+    // shared_ip: buyer shares an IP with the referrer (likely self-cashback).
     payouts: db.getReferralPayouts(user.email, 25).map((r) => ({ ...r, shared_ip: db.sharedIps(user.email, r.referred_email).length > 0 })),
     paid_list: db.getReferralPaidList(user.email, 10),
     payout_settings: db.getPayoutSettings(user.email), // full account, admin only
@@ -178,8 +170,7 @@ router.get('/api/bot-admin/payouts', (req, res) => {
   if (user) res.json(payoutsView(user));
 });
 
-// The admin sent `amount` rubles: logged and taken off the balance (the
-// user sees it in the website/launcher payout ledger).
+// Admin sent `amount` rubles: logged and deducted from the balance.
 router.post('/api/bot-admin/payouts/mark', (req, res) => {
   const user = botAdminUser(req, res);
   if (!user) return;

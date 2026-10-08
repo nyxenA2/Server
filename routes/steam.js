@@ -11,8 +11,7 @@ router.get('/api/steam-desc/:appId', async (req, res) => {
 
   const appId = parseInt(req.params.appId, 10);
   if (!appId || isNaN(appId)) return res.status(400).json({ error: 'invalid appId' });
-  // Only games this server actually lists get a live Steam lookup; anything
-  // else is answered from cache or with null, never fetched or stored.
+  // Live Steam lookup only for listed games; others come from cache or null.
   if (!catalog.KNOWN_APP_IDS.has(String(appId)) && steamDescCache[appId] === undefined)
     return res.json({ description: null });
   if (steamDescCacheFull() && steamDescCache[appId] === undefined)
@@ -41,11 +40,7 @@ router.get('/api/steam-desc/:appId', async (req, res) => {
   }
 });
 
-// Last step of the website's cover fallback chain. Newer games keep their
-// header art under a per-upload hash that can't be guessed from the app id,
-// so ask Steam once and redirect the <img> there. Known catalog ids only, so
-// this can't be used as an open Steam proxy; in-memory cache is bounded by
-// the catalog size.
+// Last cover fallback: ask Steam once for the per-upload header hash and redirect. Catalog ids only (no open proxy).
 const steamArtCache = new Map(); // appId -> url | null
 router.get('/api/steam-art/:appId', async (req, res) => {
   res.set('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -71,10 +66,7 @@ router.get('/api/steam-art/:appId', async (req, res) => {
   res.redirect(302, url);
 });
 
-// Cover art from our own cache (lib/art.js): /api/art/<appId>/poster (300x450,
-// launcher cards) or /header (460x215, website). Catalog ids only. The first
-// request for a game builds it (a second or two); after that it's a 10-30 KB
-// file the client caches for a month.
+// Cover from our cache (art.js): /poster 300x450, /header 460x215; first request builds it.
 router.get('/api/art/:appId/:kind', async (req, res) => {
   res.set('Cross-Origin-Resource-Policy', 'cross-origin');
   const { appId, kind } = req.params;

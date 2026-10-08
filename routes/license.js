@@ -9,11 +9,7 @@ const { authLimiter } = require('../lib/limiters');
 
 const router = express.Router();
 
-// Bridge for NovaLauncher's own subscription UI: it deals in a lowercase
-// license tier via an opaque "license token", while this server's real
-// accounts use email+password+hwid (JWT). Accepts the SAME JWT `/api/login`
-// issues as the "token" and lowercases the account's tier; STAFF (internal,
-// not a public plan) maps to the top public tier instead of its own name.
+// Bridge for the launcher's subscription UI: accepts the /api/login JWT, lowercases tier; STAFF maps to the top public tier.
 function mapAccountTierToLicenseTier(tier) {
   if (tier === 'STAFF') return 'max';
   return tier.toLowerCase();

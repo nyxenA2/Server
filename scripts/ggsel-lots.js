@@ -1,6 +1,5 @@
-// Creates/updates the Nova Launcher lots on GGsel and tops their stock back up to
-// STOCK. Run on the VPS: cd /root/nova-server && node scripts/ggsel-lots.js
-// Covers are read from /root/nova-server/gg-covers/ (local copies: Server/gg-covers/, gitignored). Prints the GGSEL_GOODS mapping.
+// Create/update GGsel lots and top up stock. VPS: cd /root/nova-server && node scripts/ggsel-lots.js
+// Covers: /root/nova-server/gg-covers/ (local Server/gg-covers/). Prints GGSEL_GOODS.
 const fs = require('fs');
 const { call } = require('./ggsel-lib');
 const KEY = process.env.GGSEL_API_KEY;
@@ -35,11 +34,8 @@ const TIERS = {
   PRO: { cover: 'Pro.png', ru: 'PRO: всё из VIP, раздел «Уникальные», 3 активации за 3 дня.', en: 'PRO: everything in VIP, "Unique" section, 3 activations per 3 days.' },
   MAX: { cover: 'Max.png', ru: 'MAX: всё из PRO, раздел «Эксклюзив», онлайн-дополнения, приоритетная поддержка, 5 активаций за 3 дня.', en: 'MAX: everything in PRO, "Exclusive" section, online add-ons, priority support, 5 activations per 3 days.' },
 };
-// [tier, days, GGsel offer id (null = create on next run, then paste the
-// printed id here or a rerun creates a duplicate), price in rubles].
-// 90/180/360-day lots created 2026-10-03.
-// Longer plans are discounted vs. 30-day plans bought back to back: 90 d -15%, 180 d -25%, 360 d -35%.
-// Mirror the prices in NovaLauncher/src/pages/SubscriptionPage.tsx PLANS.
+// [tier, days, GGsel offer id (null = create next run, then paste the printed id), rubles].
+// Longer plans discounted vs 30-day: 90 d -15%, 180 d -25%, 360 d -35%. Mirror NovaLauncher SubscriptionPage.tsx PLANS.
 const TIER_LOTS = [
   ['VIP', 30, 103260519, 159], ['VIP', 90, 103334552, 405], ['VIP', 180, 103334554, 716], ['VIP', 360, 103334556, 1240],
   ['PRO', 30, 103260520, 299], ['PRO', 90, 103334558, 762], ['PRO', 180, 103334559, 1346], ['PRO', 360, 103334561, 2332],
@@ -75,14 +71,12 @@ const LOTS = [
     console.log(fields.title_ru, '→', s, offerId, s >= 300 ? JSON.stringify(j).slice(0, 400) : j.data.status);
     if (!offerId || s >= 300) continue;
     goods[offerId] = { ...reward, rub: fields.price }; // rub: base of the 55% referral commission
-    // Delivered text for autoselling — not a secret, the unique code is what
-    // gets redeemed. GGsel forbids autoselling with unlimited stock, so stock is
-    // STOCK numbered copies of the instructions.
+    // Autoselling text (not secret, the code is redeemed). GGsel forbids unlimited stock: STOCK copies.
     const prodPath = `/api_sellers/v2/offers/${offerId}/products`;
     const [, pj] = await call('GET', `${prodPath}?limit=100`, KEY);
     const stale = (pj.data || []).filter(p => p.status === 'in_stock' && !p.value.startsWith('Как получить')).map(p => p.id);
     if (stale.length) console.log('  archive stale', (await call('DELETE', prodPath, KEY, { product_ids: stale }))[0]);
-    // Product list is paginated (100/page), so take the stock count from the offer itself.
+    // Pagination is 100/page: take stock from the offer.
     const have = Math.max(0, (j.data.quantity ?? 0) - stale.length);
     for (let n = have; n < STOCK; n += 100) {
       const products = Array.from({ length: Math.min(100, STOCK - n) }, (_, i) => ({ value: `${INSTR_RU}\n\n${INSTR_EN}\n\n#${offerId}-${n + i + 1}` }));

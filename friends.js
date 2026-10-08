@@ -1,15 +1,10 @@
-// Friends, presence, live events (SSE) and co-op invites with a UDP relay.
-// Design: NovaLauncher/FRIENDS_CONCEPT.md. Mounted from server.js.
-//
-// Outward identity is the profile nickname, or the public profile id (#123)
-// for accounts without one — emails never leave here.
-// Presence and SSE streams live in process memory (they rebuild themselves
-// within one heartbeat after a restart); friendships and co-op sessions are
-// in SQLite (db.js).
+// Friends, presence, SSE events, co-op invites + UDP relay.
+// Outward identity: nickname or #id, never email. Presence/SSE in memory; the rest in SQLite.
 const crypto    = require('crypto');
 const dgram     = require('dgram');
 const rateLimit = require('express-rate-limit');
 const sessions  = require('./lib/sessions');
+const { PUBLIC_API, PUBLIC_HOST } = require('./lib/config');
 
 const MAX_FRIENDS        = 100;
 const MAX_INCOMING       = 20;
@@ -22,8 +17,7 @@ const VIDEO_MODES        = new Set(['remoteplay']); // 'stream' needs P2P (conce
 
 const RELAY_PORT         = Number(process.env.RELAY_PORT ?? 27961);
 const RELAY_BIND         = process.env.RELAY_BIND || '0.0.0.0';
-const RELAY_PUBLIC_HOST  = process.env.RELAY_PUBLIC_HOST || 'api.grimunlocked.cc';
-const PUBLIC_API         = process.env.PUBLIC_API_BASE || 'https://api.grimunlocked.cc';
+const RELAY_PUBLIC_HOST  = process.env.RELAY_PUBLIC_HOST || PUBLIC_HOST;
 const RELAY_MAGIC        = 0x4e565231; // 'NVR1'
 const RELAY_HEADER       = 21;         // magic(4) + session id(16) + role(1)
 const RELAY_MAX_PKT      = 256;
@@ -58,9 +52,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   app.get('/api/events', (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
-    // ?passive=1 (the nova-net helper): rides along with the launcher's own
-    // stream, never takes the account over, and is refused while another PC
-    // holds it — the helper reconnects every second and would bounce it.
+    // ?passive=1 (nova-net helper): never takes the account over, refused while another PC holds it.
     const passive = req.query.passive === '1';
     if (passive && sessions.inUseElsewhere(req, user.email))
       return res.status(409).json({ error: 'Account in use on another device' });
@@ -69,9 +61,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     res.write(': connected\n\n');
     let set = streams.get(user.email);
     if (!set) streams.set(user.email, (set = new Set()));
-    // One active launcher per account (lib/sessions.js): a stream from another
-    // device takes over — the old device is told and its streams end (its
-    // launcher stops reconnecting until the player chooses "play here").
+    // One active launcher per account: a new device takes over, the old one is told.
     const did = req._jwt?.did ?? null;
     res._did = did;
     if (did && !passive) {
@@ -86,8 +76,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
       }
       sessions.active.set(user.email, did);
     }
-    // A launcher that reconnects in a loop without closing would otherwise
-    // pile up sockets; keep the newest few.
+    // Keep the newest few sockets per reconnect loop.
     if (set.size >= 3) { const oldest = set.values().next().value; set.delete(oldest); oldest.end(); }
     set.add(res);
     const ping = setInterval(() => res.write(': ping\n\n'), 25 * 1000);
@@ -109,7 +98,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     if (!user) return;
     const state = req.body?.state;
     if (!PRESENCE_STATES.has(state)) return res.status(400).json({ error: 'state: online | in-game | dnd' });
-    // Optional "playing" label (game name / room id) shown to friends.
+    // Optional "playing" label.
     const g = req.body?.game;
     const game = typeof g === 'string' && g.trim() ? g.trim().slice(0, 64) : null;
     const prev = statusOf(user.email), prevGame = gameOf(user.email);
@@ -119,8 +108,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   });
 
   // ── friends ────────────────────────────────────────────────────────────────
-  // Avatar as a content-addressed URL (GET /api/avatar/:hash, cached forever
-  // by the client) — the list is re-read on every friend's status change.
+  // Content-addressed avatar URL, cached by the client.
   const avatarUrl = (email) => { const h = db.getAvatarHash(email); return h ? `${PUBLIC_API}/api/avatar/${h}` : null; };
   function card(email, withStatus) {
     const p = db.getProfile(email);
@@ -150,16 +138,18 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     });
   });
 
-  // Resolves body.nickname / :nickname — a nickname, or a profile id as
-  // "#123" / "123" (nicknames can't contain '#'; an all-digit nickname wins
-  // over the id) — to the other account, or answers the request with an
-  // error and returns null.
+  // Nickname or "#id" to email, or null.
+  function resolveHandle(handle) {
+    const h = handle.trim();
+    const id = h.match(/^#?(\d{1,10})$/)?.[1];
+    return (!h.startsWith('#') && db.getEmailByNickname(h)?.email) || (id && db.getEmailByPublicId(id)) || null;
+  }
+
+  // Resolve nickname or "#id" to an account, or reply with an error and return null.
   function target(req, res, me) {
     const handle = req.params.nickname ?? req.body?.nickname;
     if (typeof handle !== 'string' || !handle.trim() || handle.length > 40) { res.status(400).json({ error: 'Укажи ник или ID' }); return null; }
-    const h = handle.trim();
-    const id = h.match(/^#?(\d{1,10})$/)?.[1];
-    const email = (!h.startsWith('#') && db.getEmailByNickname(h)?.email) || (id && db.getEmailByPublicId(id)) || null;
+    const email = resolveHandle(handle);
     if (!email) { res.status(404).json({ error: 'Пользователь не найден' }); return null; }
     if (email === me) { res.status(400).json({ error: 'Это ты' }); return null; }
     return email;
@@ -172,7 +162,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     const to = target(req, res, me);
     if (!to) return;
     if (db.isBlocked(me, to)) return res.status(400).json({ error: 'Ты заблокировал этого пользователя' });
-    // Silent block: the sender sees the same success as a normal request.
+    // Silent block: sender sees success.
     if (db.isBlocked(to, me)) return res.json({ success: true, status: 'pending' });
 
     const existing = db.getFriendship(me, to);
@@ -211,7 +201,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     res.json({ success: true });
   });
 
-  // Unfriend, cancel an outgoing request, or drop an incoming one.
+  // Unfriend, cancel outgoing, or drop incoming.
   app.delete('/api/friends/:nickname', actionLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -242,8 +232,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     res.json({ success: true });
   });
 
-  // A friend's profile card: art, plan, sign-up date and library. Friends
-  // only — strangers get the same 404 as a missing account.
+  // Friend's profile card; strangers get 404.
   app.get('/api/friends/profile/:nickname', actionLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -279,7 +268,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
       role: isHost ? 'host' : 'guest',
       partner: nameOf(isHost ? s.guest : s.host),
       expiresAt: s.expires_at,
-      // Only once both sides agreed: the relay address and the mod's packet token.
+      // Relay address and packet token, only once both agreed.
       connection: s.state === 'active'
         ? { relayHost: RELAY_PUBLIC_HOST, relayPort: RELAY_PORT, sessionId: s.id, token: s.token }
         : null,
@@ -308,7 +297,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     if (st === 'offline') return res.status(409).json({ error: 'Друг не в сети' });
     if (st === 'dnd') return res.status(409).json({ error: 'Друг не принимает приглашения' });
 
-    // One session per host at a time: a new invite replaces the old one.
+    // One session per host: new invite replaces the old.
     for (const s of db.openCoopSessionsFor(me)) closeSession(s, 'replaced');
     const now = Date.now();
     const s = db.createCoopSession({
@@ -329,7 +318,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     if (s.expires_at < Date.now()) { closeSession(s, 'expired'); return res.status(410).json({ error: 'Приглашение истекло' }); }
     if (!req.body?.accept) { closeSession(s, 'declined'); return res.json({ success: true }); }
 
-    // Accepting ends any other session the guest was in.
+    // Accepting ends the guest's other sessions.
     for (const o of db.openCoopSessionsFor(user.email)) if (o.id !== s.id) closeSession(o, 'replaced');
     const active = { ...s, state: 'active', expires_at: Date.now() + SESSION_TTL_MS };
     db.setCoopState(s.id, 'active', active.expires_at);
@@ -348,12 +337,8 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   });
 
   // ── UDP relay ──────────────────────────────────────────────────────────────
-  // Datagram: 'NVR1' | session id (16 bytes) | role (0 host, 1 guest) | payload.
-  // A header-only datagram is a keepalive (registers/refreshes the sender's
-  // address, never forwarded). Each role's address is pinned by its first
-  // packet; another source for the same role is ignored unless the pinned one
-  // has been silent for 5 s (NAT rebinding, Wi-Fi reconnect). Payload bytes
-  // are forwarded as-is and never logged.
+  // Datagram: 'NVR1' | session id (16) | role (0 host, 1 guest) | payload.
+  // Header-only = keepalive. Role address pinned by first packet; replaced after 5 s silence. Payload never logged.
   const relays = new Map(); // id -> { expires, peers: [peer|null, peer|null], windowStart, count }
   function openRelay(s) { relays.set(s.id, { expires: s.expires_at, peers: [null, null], windowStart: 0, count: 0 }); }
 
@@ -387,8 +372,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   db.pruneCoopSessions();
   for (const s of db.activeCoopSessions()) openRelay(s);
 
-  // Presence timeouts, expired invites/sessions, and sessions whose player
-  // vanished without closing (launcher killed, PC off).
+  // Expire presence, invites, and sessions of vanished players.
   setInterval(() => {
     const now = Date.now();
     for (const [email, p] of presence) {
@@ -401,21 +385,18 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   }, 15 * 1000).unref();
   setInterval(() => db.pruneCoopSessions(), 60 * 60 * 1000).unref();
 
-  // Invites (2 min) and sessions (6 h) expire on their own clock.
+  // Invites 2 min, sessions 6 h.
   setInterval(() => {
     for (const s of db.expiredOpenCoopSessions()) closeSession(s, 'expired');
   }, 5 * 1000).unref();
 
-  // For rooms.js: a nickname or "#id" to an account, only if the two are friends.
+  // For rooms.js: nickname or "#id" to account, friends only.
   const friendByHandle = (handle, me) => {
-    const h = typeof handle === 'string' ? handle.trim() : '';
-    if (!h || h.length > 40) return null;
-    const id = h.match(/^#?(\d{1,10})$/)?.[1];
-    const email = (!h.startsWith('#') && db.getEmailByNickname(h)?.email) || (id && db.getEmailByPublicId(id)) || null;
+    const email = typeof handle === 'string' && handle.length <= 40 ? resolveHandle(handle) : null;
     return email && email !== me && db.getFriendship(me, email)?.status === 'accepted' ? email : null;
   };
 
-  // Accounts with a live event stream right now (deploy pre-check, /api/health).
+  // Accounts with a live stream (deploy pre-check).
   const onlineCount = () => streams.size;
 
   return { send, sendAll, statusOf, gameOf, avatarUrl, friendByHandle, onlineCount }; // reused by rooms.js and server.js

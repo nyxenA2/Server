@@ -1,5 +1,5 @@
 'use strict';
-// The signed-in account: status, profile, daily claim, activation quota, library.
+// Signed-in account: status, profile, daily claim, quota, library.
 const express = require('express');
 const db = require('../db');
 const { CYCLE_TIME, TIER_LIMITS } = require('../lib/config');
@@ -13,14 +13,13 @@ router.get('/api/user-status', (req, res) => {
   let user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   user = freshUser(user);
-  // The caller's own Discord link, if /link + /verify-link ever completed.
-  // Lookup by Discord id stays bot-only; this direction is the account
-  // asking about itself, which is what the web profile page shows.
+  // Caller's own Discord link (shown on the web profile).
   const discordLink = db.getDiscordLinkByEmail(user.email);
   res.json({
     tier:             user.tier,
     activations:      user.activations_this_cycle,
     extra:            user.extra_activations,
+    base_limit:       TIER_LIMITS[user.tier] ?? 1,
 
     unlimited:        false,
     limit_reset_at:   new Date(user.last_cycle_start + CYCLE_TIME).toISOString(),
@@ -40,10 +39,7 @@ router.get('/api/user-status', (req, res) => {
 });
 
 // ── Profile customization ────────────────────────────────────────────────────
-// Every field is optional and independently nullable (null = back to default).
-// Avatars are uploaded as small data URLs (the launcher downsizes to 256px
-// before sending); the magic-byte check makes sure the bytes are really the
-// image type the prefix claims, since other clients render them.
+// Fields optional, null = default. Avatars are small data URLs; magic bytes must match the claimed type.
 const AVATAR_MAX_CHARS = 200_000;
 const BANNER_GRADIENTS = 8;
 const IMAGE_MAGIC = {
@@ -87,8 +83,7 @@ router.get('/api/profile', (req, res) => {
   res.json(db.getProfile(user.email));
 });
 
-// Avatar bytes by content hash (friend lists link here). The 128-bit hash
-// is only handed out to friends; the bytes never change for a given hash.
+// Avatar bytes by content hash; immutable per hash.
 router.get('/api/avatar/:hash', (req, res) => {
   if (!/^[0-9a-f]{32}$/.test(req.params.hash)) return res.status(404).end();
   const m = db.getAvatarByHash(req.params.hash)?.match(/^data:(image\/(?:png|jpeg|webp));base64,(.+)$/);
@@ -97,8 +92,7 @@ router.get('/api/avatar/:hash', (req, res) => {
   res.send(Buffer.from(m[2], 'base64'));
 });
 
-// Cosmetic only (nickname/avatar/banner/accent), so the website may edit it
-// too — same validation and rate limit as the launcher.
+// Cosmetic only, so the website may edit too (same validation and limit).
 router.post('/api/profile', profileLimiter, (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
@@ -116,8 +110,7 @@ router.post('/api/profile', profileLimiter, (req, res) => {
   res.json(db.saveProfile(user.email, next));
 });
 
-// Daily-login sapphire streak: call once per app session/day. Idempotent —
-// second call same UTC day just reports { alreadyClaimed: true }, no double award.
+// Daily streak, idempotent: repeat same UTC day returns { alreadyClaimed: true }.
 router.post('/api/claim-daily', (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
@@ -129,8 +122,7 @@ router.post('/api/check-limit', (req, res) => {
   if (!user) return;
   user = refreshUserStatus({ ...user });
   db.saveUser(user);
-  // Already activated (or rented) games re-download for free — see
-  // chargeActivation in routes/files.js, which is what actually spends a slot.
+  // Activated or rented games re-download free (chargeActivation in files.js).
   const gameId = req.body?.game_id != null ? String(req.body.game_id) : null;
   if (gameId && (db.hasUserActivation(user.email, gameId) || hasRental(user, gameId)))
     return res.json({ allowed: true, remaining: null });
@@ -144,20 +136,13 @@ router.post('/api/check-limit', (req, res) => {
   res.status(403).json({ allowed: false, error: 'Limit reached', reset_in: timeLeft });
 });
 
-// Launchers call this after an install. The slot is now spent (and the game
-// recorded under its catalog name) by the .lua download itself —
-// chargeActivation in routes/files.js — so this only answers success. It used
-// to count here too, trusting a client that could simply not call it, and
-// stored whatever game_name the client sent into the public top-games list.
+// Slot is spent by the .lua download itself (chargeActivation); this only answers success.
 router.post('/api/confirm-activation', (req, res) => {
   if (!requireAuth(req, res)) return;
   res.json({ success: true });
 });
 
-// Launcher → server mirror of the local library (nova_installed_games): games
-// the launcher no longer has drop off the account's history (a reinstall then
-// spends a slot again). It can't add games — a history row means "activated,
-// re-download free". Launcher token only; unknown ids drop.
+// Mirror of the local library: drops missing games (reinstall spends a slot), never adds. Launcher token only.
 router.post('/api/sync-library', profileLimiter, (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
@@ -175,8 +160,7 @@ router.post('/api/sync-library', profileLimiter, (req, res) => {
   res.json({ synced: games.length });
 });
 
-// The caller's own activation history, newest first — read-only, so the web
-// profile may use it.
+// Own activation history, newest first (read-only).
 router.get('/api/my-activations', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
@@ -198,9 +182,7 @@ router.get('/api/top-games', (req, res) => {
   }
 });
 
-// Launcher devices of this account (lib/auth.js "Launcher devices"). The
-// website shows them with a "remove" button; removing signs that PC out and
-// frees its slot, and counts as the device swap (once per DEVICE_SWAP_MS).
+// Launcher devices; removing signs that PC out and counts as the swap (DEVICE_SWAP_MS).
 router.get('/api/devices', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
@@ -225,9 +207,7 @@ router.post('/api/devices/remove', profileLimiter, (req, res) => {
   res.json({ success: true });
 });
 
-// "Сменил ПК" on the website profile (pre-device launchers): frees the hardware binding, once per 30
-// days; the next launcher login (password) binds the new machine. Admins can
-// always do it from the Discord panel.
+// "Changed PC": frees the hardware binding, once per 30 days; next login binds the new machine.
 const HWID_SELF_RESET_MS = 30 * 24 * 60 * 60 * 1000;
 router.post('/api/unbind-hwid', profileLimiter, (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });

@@ -1,21 +1,18 @@
 'use strict';
-// Catalog lists, mods, download tokens and the online-files listing.
+// Catalog lists, mods, download tokens, online-files listing.
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { DOWNLOAD_TOKEN_KEY, storagePath } = require('../lib/config');
-const { requireAuth, deviceMatches, freshUser } = require('../lib/auth');
-const { inUseElsewhere } = require('../lib/sessions');
+const { requireAuth, requireDevice, freshUser } = require('../lib/auth');
 const { downloadTokenLimiter, gameLookupLimiter, gameRequestLimiter } = require('../lib/limiters');
 const { lookup, addGame } = require('../lib/mhImport');
 const { catalog, userCanDownloadApp, withDescs } = require('../lib/catalog');
 
 const router = express.Router();
 
-// `?slim=1` leaves the depot lists out (about 70% of the bytes): the launcher
-// asks for a game's depots when it installs it, GET /api/game-depots/:appId.
-// Without it the answer is exactly what older launchers expect.
+// `?slim=1` omits depots (~70% of bytes); fetched per game on install.
 const listOf = (req, games) => {
   const list = withDescs(games);
   return req.query.slim === '1' ? list.map(({ depots: _depots, ...g }) => g) : list;
@@ -25,9 +22,7 @@ router.get('/api/games', (req, res) => {
   res.json(listOf(req, catalog.standardGames));
 });
 
-// The manifests of one game, for installing it. Same exposure as the lists
-// (standard: public; the gated sections: any logged-in account); the files
-// themselves stay behind the tier check of the download token.
+// One game's manifests; same exposure as the lists, files behind the tier check.
 router.get('/api/game-depots/:appId', (req, res) => {
   const { appId } = req.params;
   if (!/^\d+$/.test(appId)) return res.status(400).json({ error: 'Invalid appId' });
@@ -38,11 +33,8 @@ router.get('/api/game-depots/:appId', (req, res) => {
   res.json({ depots: game.depots ?? [] });
 });
 
-// Public showcase for the marketing site — id/name/category only, no
-// depots/manifests (those stay server-side). Deliberately excludes
-// catalog.adultGames: everything else needs no login to browse on the launcher
-// either, adult content does.
-// Launcher "Моды" page: one card per modded game, details under "Подробнее".
+// Public showcase: id/name/category only; adult games excluded.
+// Launcher "Моды" page: one card per modded game.
 router.get('/api/mods', (_req, res) => {
   res.json({ mods: catalog.mods ?? [] });
 });
@@ -79,7 +71,7 @@ router.get('/api/exclusive-games', (req, res) => {
 });
 
 
-// Games ManifestHub has but our catalog doesn't: search by title/appid, add one on request.
+// ManifestHub games missing from our catalog: search and add on request.
 router.get('/api/games/lookup', gameLookupLimiter, async (req, res) => {
   if (!requireAuth(req, res)) return;
   try {
@@ -104,10 +96,7 @@ router.post('/api/games/request', gameRequestLimiter, async (req, res) => {
 router.post('/api/download-token', downloadTokenLimiter, (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  if (!deviceMatches(req))
-    return res.status(403).json({ error: 'Device mismatch' });
-  if (inUseElsewhere(req, user.email))
-    return res.status(409).json({ error: 'Account in use on another device' });
+  if (!requireDevice(req, res, user)) return;
 
   const { appId } = req.body;
   if (!appId || !/^\d+$/.test(String(appId)))
@@ -128,18 +117,13 @@ router.post('/api/download-token', downloadTokenLimiter, (req, res) => {
 router.get('/api/online-files/:appId', async (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  if (!deviceMatches(req))
-    return res.status(403).json({ error: 'Device mismatch' });
+  if (!requireDevice(req, res, user, false)) return;
   const { appId } = req.params;
   if (!/^\d+$/.test(appId))
     return res.status(400).json({ error: 'Invalid appId' });
   if (!userCanDownloadApp(user, appId))
     return res.status(403).json({ error: 'Insufficient tier for this game' });
-  // Same root the static handler serves from (STORAGE_DIR), not a hardcoded
-  // ./storage — in prod those are different directories, so this used to
-  // report "no online files" for every game. Exclusive-tier addon files
-  // live under storage/exclusive/, not storage/Online/ — see
-  // rewriteOnlineUrlForExclusive's comment for why the split exists.
+  // Serve from STORAGE_DIR; exclusive addon files live in storage/exclusive/.
   const onlineDir = catalog.EXCLUSIVE_IDS.has(String(appId))
     ? path.join(storagePath, 'exclusive', appId)
     : path.join(storagePath, 'Online', appId);

@@ -1,18 +1,7 @@
-// Owner-side tool for the per-order TON addresses (lib/wallet.js). Run it on
-// YOUR PC, never on the VPS: it asks for the wallet's 24-word seed, keeps it
-// in memory only and talks to toncenter directly.
-//
-//   node scripts/ton-wallet.mjs pubkey
-//       Prints TON_PUBLIC_KEY for the server's .env, and the address of
-//       subwallet 0 (the plain v4R2 wallet) — keep ~1 TON there: it pays the
-//       gas to move USDT out of the order addresses.
-//
-//   node scripts/ton-wallet.mjs sweep <storage address> <last index> [--dry]
-//       Moves USDT and TON from order addresses 1..<last index> to <storage
-//       address>. <last index>: GET /api/admin/wallet-index (x-admin-secret).
-//       --dry only lists balances.
-//
-// Optional env: TONCENTER_API_KEY (else ~1 request/s).
+// Owner-side TON tool (lib/wallet.js). Run on YOUR PC, never the VPS: asks for the 24-word seed, memory only.
+//   pubkey                                   prints TON_PUBLIC_KEY and subwallet 0 address (keep ~1 TON for gas)
+//   sweep <storage address> <last index> [--dry]   moves USDT/TON from order addresses 1..last (GET /api/admin/wallet-index); --dry lists balances
+// Optional env: TONCENTER_API_KEY.
 import readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { mnemonicToPrivateKey } from '@ton/crypto';
@@ -83,7 +72,7 @@ for (let i = 1; i <= last; i++) {
   if (dry) continue;
 
   if (usdt > 0n) {
-    // The order address needs TON to pay for the jetton transfer.
+    // Order address needs TON for the jetton transfer.
     if (ton < toNano('0.1')) {
       await send(gas, keys.secretKey, internal({ to: addr, value: toNano('0.12'), bounce: false }));
       console.log('   gas topped up');

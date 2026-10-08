@@ -1,7 +1,4 @@
-// Shared SSH/SCP plumbing for the scripts that talk to the VPS (deploy.mjs,
-// publish-emu.mjs). The SSH key is passphrase-protected; the passphrase comes
-// from the DPAPI-saved secret (game-adder/lib/vpsSecret.mjs) and is used only
-// to make a temporary unencrypted copy of the key, deleted by close().
+// SSH/SCP plumbing for VPS scripts. Passphrase from the DPAPI secret makes a temporary unencrypted key, deleted by close().
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';

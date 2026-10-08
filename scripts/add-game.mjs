@@ -1,17 +1,8 @@
-// Turns the .zip the Telegram bot (/app <name-or-appid>) hands out into a
-// games.js entry, without hand-typing depot ids or manifest hashes — see
-// scripts/lib/gameZip.mjs for how. Only touches the LOCAL repo (games.js +
-// a local storage/ staging mirror) — never the VPS. Deploying (scp the
-// staged files + games.js, then POST /api/admin/reload-games — no pm2
-// restart needed anymore) stays a separate, explicit step. See
-// PROJECT_MAP.md, or just use the game-adder desktop tool for the whole
-// pipeline including deploy: scripts/game-adder/.
-//
+// Turn a Telegram-bot .zip into a games.js entry (see lib/gameZip.mjs). LOCAL only (games.js + storage/ staging); deploy is separate (or use scripts/game-adder/).
 // Usage:
-//   node scripts/add-game.mjs "How to Fish-4001890(tg@steam_tools).zip"   (category auto-picked from Steam)
-//   node scripts/add-game.mjs game.zip --category=standard
+//   node scripts/add-game.mjs "Game-4001890(tg@steam_tools).zip"   (category auto-picked)
 //   node scripts/add-game.mjs game.zip --category=exclusive --online=true --name="Custom Name"
-//   ... --force   (proceed even if a depot id collides with another game)
+//   ... --force   (ignore depot id collision)
 
 import {
   extractAndParseZip, fetchSteamInfo, loadGamesData, checkConflicts,
@@ -28,10 +19,7 @@ function parseArgs(argv) {
   return args;
 }
 
-// Throws instead of process.exit()-ing directly — an abrupt exit while a
-// fetch()/child-process handle is still settling crashes with a native
-// "UV_HANDLE_CLOSING" assertion on some Node versions. Letting the error
-// propagate to the top-level catch (which just sets exitCode) exits clean.
+// Throw, don't process.exit: abrupt exit crashes with UV_HANDLE_CLOSING on some Node versions.
 function fail(msg) {
   throw new Error(msg);
 }

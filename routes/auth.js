@@ -16,12 +16,8 @@ const { authLimiter, codeLimiter } = require('../lib/limiters');
 
 const router = express.Router();
 
-// Launchers that send `device_secret` are bound by device, not by MachineGuid
-// (see "Launcher devices" in lib/auth.js); older ones keep the hwid path.
-// Returns the device part of the JWT claims ({} for an older launcher), or
-// answers the request itself (bad secret, device limit, swap too soon) and
-// returns null. A new device past the limit must name one to replace
-// (`replace_device`), at most once per DEVICE_SWAP_MS.
+// Device claims for launchers sending `device_secret` ({} for older ones), or answers the request itself and returns null.
+// A new device past the limit must name `replace_device`, once per DEVICE_SWAP_MS.
 function deviceClaims(req, res, email) {
   const secret = req.body.device_secret;
   if (secret === undefined) return {};
@@ -76,7 +72,7 @@ router.post('/api/register', authLimiter, async (req, res) => {
     resolvedReferral = code;
   }
   const hashedPassword = await bcrypt.hash(password, 10);
-  // After the await: another request may have claimed this hwid meanwhile.
+  // Re-check after await: hwid may be claimed meanwhile.
   if (!freeHwidForClaim(hwid, email))
     return res.status(400).json({ error: 'Hardware already registered' });
   try {
@@ -87,20 +83,15 @@ router.post('/api/register', authLimiter, async (req, res) => {
     if (e.message === 'HWID_EXISTS')  return res.status(400).json({ error: 'Hardware already registered' });
     throw e;
   }
-  // A brand-new account has no devices, so this only fails on a bad secret —
-  // the account then exists and the launcher simply logs in.
+  // New account has no devices; fails only on a bad secret.
   const dev = deviceClaims(req, res, email);
   if (!dev) return;
-  // Referral sapphires are paid later: the friend's 25 on email verification,
-  // the referrer's bonus on the friend's first purchase (shop.js).
+  // Referral sapphires: friend's 25 on email verify, referrer's bonus on first purchase.
   const token = jwt.sign({ email, ...(dev.did ? { did: dev.did } : { hwid }), tv: 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
   res.json({ token });
 });
 
-// Shared password-auth core for /api/login and /api/web-login: lockout check,
-// user lookup, bcrypt compare, and login_fails bookkeeping (per email + IP).
-// /api/login doesn't require an email up front: an empty one never touches
-// login_fails.
+// Shared password auth for /api/login and /api/web-login: lockout, bcrypt, login_fails per email+IP.
 async function authenticateByEmail(email, password, ip) {
   const failKey = `${email}|${ip}`;
   if (email && loginLocked(failKey)) return { error: 'locked' };
@@ -124,12 +115,11 @@ router.post('/api/login', authLimiter, async (req, res) => {
   const dev = deviceClaims(req, res, auth.user.email);
   if (!dev) return;
   if (!dev.did && auth.user.hwid !== hwid) {
-    // Unverified accounts aren't bound yet, and an admin may have unbound the
-    // hardware (Windows reinstall changes MachineGuid): follow the user here.
+    // Unverified or admin-unbound hardware: follow the user.
     const unbound = auth.user.email_verified !== 1 || String(auth.user.hwid).startsWith('unbound:');
     const canRebind = unbound && hwid && !String(hwid).startsWith('unbound:')
       && freeHwidForClaim(hwid, auth.user.email);
-    // The password was right: not a failed login, so no lockout count.
+    // Right password: not a failed login.
     if (!canRebind) return res.status(403).json({ error: 'Hardware mismatch' });
     db.rebindHwid(auth.user.email, hwid);
   }
@@ -138,11 +128,7 @@ router.post('/api/login', authLimiter, async (req, res) => {
   res.json({ token });
 });
 
-// Website login — no hwid, since a browser can't supply the launcher's
-// MachineGuid. Registration stays app-only (hwid check there is what stops
-// one-click account farming); this route only ever logs an existing account
-// in. The issued token carries scope:'web' so requireAuth() rejects it
-// everywhere except the one status-read route the site actually uses.
+// Web login, no hwid; token scope 'web' is rejected by requireAuth() except on the status route.
 router.post('/api/web-login', authLimiter, async (req, res) => {
   const { password } = req.body;
   const email = normEmail(req.body.email);
@@ -166,8 +152,7 @@ router.post('/api/forgot-password', codeLimiter, async (req, res) => {
     const code = generate6();
     const exp  = Date.now() + 15 * 60 * 1000;
     db.saveUser({ ...user, reset_code: code, reset_code_exp: exp });
-    // A fresh code gets a fresh 5-try budget; failures are counted per code
-    // kind, so someone burning reset guesses can't kill email verification.
+    // Fresh code, fresh 5-try budget; failures counted per code kind.
     clearCodeFail(`reset:${user.email}`);
     try {
       await sendMail(
@@ -193,8 +178,7 @@ router.post('/api/reset-password', codeLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Password too short (min 8)' });
   if (tooLong(new_password, 200))
     return res.status(400).json({ error: 'Field too long' });
-  // Same lookup as /api/forgot-password: the code may have gone to the
-  // account's contact email, so that address must work here too.
+  // Same lookup as /api/forgot-password (contact email).
   const user = db.getUserByAnyEmail(email);
   if (!user || !user.reset_code)
     return res.status(400).json({ error: 'Reset code not requested' });
@@ -207,13 +191,9 @@ router.post('/api/reset-password', codeLimiter, async (req, res) => {
   }
   clearCodeFail(`reset:${user.email}`);
   const hashed = await bcrypt.hash(new_password, 10);
-  // Re-read after the await: saveUser writes the WHOLE user object, so saving
-  // the copy captured ~100ms ago would silently roll back anything that
-  // changed meanwhile (a sapphire purchase, a tier activation).
+  // Re-read: saveUser writes the whole user, a stale copy would roll back changes.
   const fresh = db.getUserByEmail(user.email) ?? user;
-  // token_version + 1 revokes every token issued before the reset (launcher
-  // and web) — the point of resetting a password on a compromised account —
-  // and the device list empties, so an intruder's PC doesn't keep a slot.
+  // token_version + 1 revokes old tokens; device list emptied.
   db.saveUser({ ...fresh, password: hashed, reset_code: null, reset_code_exp: null, token_version: (fresh.token_version ?? 0) + 1 });
   db.clearDevices(fresh.email);
   res.json({ success: true });
@@ -270,10 +250,7 @@ router.post('/api/verify-email', codeLimiter, async (req, res) => {
   if (user.pending_email) { updates.contact_email = user.pending_email; updates.pending_email = null; }
   db.saveUser({ ...user, ...updates });
 
-  // Welcome bonus for the account that entered a referral code — the sign-up
-  // screen promises 25 sapphires, paid once a real email is verified. The
-  // referrer's own bonus waits for this account's first purchase (shop.js):
-  // a verified throwaway inbox costs nothing, a purchase does.
+  // Welcome bonus 25 sapphires on email verify; referrer waits for first purchase.
   if (wasFirstVerification && user.referred_by) db.addSapphires(user.email, 25);
 
   res.json({ success: true, contact_email: updates.contact_email || user.contact_email || null });

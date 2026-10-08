@@ -1,5 +1,4 @@
-// Self-check for direct payments (routes/pay.js): node scripts/test-pay.js (from Server/)
-// Runs the real server.js against a temp DB with Telegram, Crypto Pay and Skinsback mocked via fetch.
+// Self-check for routes/pay.js: node scripts/test-pay.js (real server.js, temp DB, mocked fetch).
 const assert = require('assert');
 const crypto = require('crypto');
 const path = require('path');
@@ -12,7 +11,7 @@ Object.assign(process.env, {
   TRON_ADDRESSES: 'TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G', WALLET_POLL_GAP_MS: '1',
 });
 const calls = [];
-// Wallet mocks: balances per TON address, incoming TRC20 transfers.
+// Mocks: TON balances, TRC20 transfers.
 const tonBalance = {}, usdtTonBalance = {};
 let tronTxs = [];
 let invoiceId = 75; // the second crypto order gets 77, the one its webhook below pays
@@ -95,7 +94,7 @@ setTimeout(async () => {
     assert.equal(user().exp_date, exp, 'replayed payment must not extend twice');
     r = await post('/api/pay/order', { id: starsOrder }); assert.equal(r[1].status, 'paid');
 
-    // Same tier again just extends, so creating it is allowed.
+    // Same tier again extends: allowed.
     r = await post('/api/pay/create', { item: 'tier:VIP:30', method: 'crypto' }); assert.equal(r[0], 200);
 
     // Crypto Pay: signed webhook only.
@@ -113,7 +112,7 @@ setTimeout(async () => {
     await sendHook(sig);
     assert.equal(user().sapphires, 250, 'replayed crypto webhook must not pay twice');
 
-    // Skinsback: create is signed; less than the price becomes sapphires.
+    // Skinsback: signed create; underpay becomes sapphires.
     r = await post('/api/pay/create', { item: 'tier:PRO:30', method: 'skins' });
     const skinsOrder = r[1].order_id;
     const sb = calls.filter((c) => c.method === 'skinsback').pop().body;
@@ -125,7 +124,7 @@ setTimeout(async () => {
     assert.equal(user().sapphires, 370);
     assert.equal(user().tier, 'VIP');
 
-    // Own wallets: a fresh TON address per order, paid by balance.
+    // Wallet: fresh TON address per order.
     r = await realFetch(B + '/api/pay/methods').then((x) => x.json());
     assert.deepEqual(r.methods.wallet, { ton: true, usdt_ton: true, usdt_trc20: true });
     const W = require(path.resolve('lib/wallet.js'));
@@ -153,7 +152,7 @@ setTimeout(async () => {
     assert.equal(user().sapphires, before + 200, 'a paid wallet order must not pay twice');
     r = await post('/api/pay/order', { id: tonOrder.order_id }); assert.equal(r[1].status, 'paid');
 
-    // TRC20: one shared address, each order has its own amount; a txid pays once.
+    // TRC20: shared address, unique amount, txid pays once.
     r = await post('/api/pay/create', { item: 'sapphires:250', method: 'wallet', network: 'usdt_trc20' });
     const t1 = r[1];
     r = await post('/api/pay/create', { item: 'sapphires:250', method: 'wallet', network: 'usdt_trc20' });

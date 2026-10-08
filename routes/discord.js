@@ -10,7 +10,7 @@ const { discordBotLimiter } = require('../lib/limiters');
 
 const router = express.Router();
 
-// Read-only account lookup for the Discord support bot's /lookup command.
+// Read-only lookup for the bot's /lookup.
 router.get('/api/discord/lookup', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const email = normEmail(req.query.email);
@@ -20,10 +20,7 @@ router.get('/api/discord/lookup', discordBotLimiter, (req, res) => {
   res.json(discordAccountPayload(found));
 });
 
-// Discord account linking: /link <email> -> emails a 6-digit code (15 min)
-// to the account's own address -> /verify-link <code> confirms it. Two
-// steps so the bot can never link an account it doesn't control the inbox
-// for, same trust model as password reset.
+// Discord link: /link emails a 6-digit code (15 min), /verify-link confirms; same trust model as password reset.
 const DISCORD_LINK_CODE_MS = 15 * 60 * 1000;
 router.post('/api/discord/link-request', discordBotLimiter, async (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
@@ -57,8 +54,7 @@ router.post('/api/discord/link-confirm', discordBotLimiter, (req, res) => {
   const pending = db.getLinkCode(discordId);
   if (!pending) return res.status(400).json({ error: 'No link requested' });
   if (Date.now() > pending.expires_at) return res.status(400).json({ error: 'Code expired' });
-  // 5 wrong tries burn the code: without a cap a 6-digit code could be walked
-  // within its 15 minutes, linking someone else's account to your Discord.
+  // 5 wrong tries burn the code (else 6 digits are guessable).
   if (!safeEqual(pending.code, code)) {
     if (db.noteCodeFail(`discord:${discordId}`) >= 5) db.deleteLinkCode(discordId);
     return res.status(400).json({ error: 'Invalid code' });
@@ -82,9 +78,7 @@ router.get('/api/discord/whoami', discordBotLimiter, (req, res) => {
   res.json(discordAccountPayload(user));
 });
 
-// User panel "Рефералы": the linked account's invites and payout ledger —
-// same data as /api/referral-history and /api/referral-ledger in the
-// launcher, keyed by the linked Discord id.
+// User panel "Рефералы": same data as referral-history and ledger, by linked Discord id.
 router.get('/api/discord/referrals', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const email = db.getEmailByDiscordId(String(req.query.discord_id || ''));

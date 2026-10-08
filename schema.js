@@ -1,19 +1,13 @@
 'use strict';
-// Database schema, in two layers.
-//
-//  1. LEGACY: the idempotent `CREATE ... IF NOT EXISTS` / try-`ALTER` statements
-//     that accumulated while the schema was edited in place. They run on every
-//     start and do nothing on an up-to-date database. Frozen: don't add to them.
-//  2. MIGRATIONS (migrations.js): every change from now on. Numbered by position,
-//     each one runs exactly once per database (PRAGMA user_version), inside a
-//     transaction together with the version bump.
+// Two layers: LEGACY idempotent statements (frozen, don't add),
+// then MIGRATIONS (migrations.js), run once each per PRAGMA user_version.
 const crypto = require('crypto');
 const migrations = require('./migrations');
 
 // Content address of an avatar (GET /api/avatar/:hash, profiles.avatar_hash).
 const avatarHash = (a) => (a ? crypto.createHash('sha256').update(a).digest('hex').slice(0, 32) : null);
 
-// Idempotent ADD COLUMN: an existing column is fine, any other error is not.
+// Idempotent ADD COLUMN; other errors throw.
 function addColumn(db, table, columnDef) {
   try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`); }
   catch (e) { if (!/duplicate column name/i.test(e.message)) throw e; }
@@ -148,13 +142,10 @@ function applyLegacySchema(db) {
   addColumn(db, 'users', 'last_login_ymd TEXT');
   // Promoter: admin-flagged affiliate account (/api/admin/set-promoter).
   addColumn(db, 'users', 'is_promoter INTEGER NOT NULL DEFAULT 0');
-  // Existing rows default to 'funpay' (same as the column default) — every key
-  // created before this column existed was a FunPay sapphire pack, so nothing
-  // that used to earn referral commission stops earning it.
+  // Old keys were all FunPay packs: default keeps their commission.
   addColumn(db, 'keys', "source TEXT NOT NULL DEFAULT 'funpay'");
 
-  // One-time rename of the old tier vocabulary to the current one — safe to
-  // run on every boot, becomes a no-op once every row has the new names.
+  // One-time tier rename; no-op afterwards.
   db.exec(`
     UPDATE users SET tier = CASE tier
       WHEN 'IRON' THEN 'FREE' WHEN 'SILVER' THEN 'VIP'
@@ -168,9 +159,7 @@ function applyLegacySchema(db) {
 
   db.exec('CREATE INDEX IF NOT EXISTS discord_links_email ON discord_links (email)');
 
-  // avatar_hash: content address for GET /api/avatar/:hash, so friend lists
-  // carry a short cacheable URL instead of the whole data URL (up to 200 KB)
-  // on every refresh. Backfilled once for profiles saved before the column.
+  // avatar_hash: short cacheable URL for friend lists, backfilled once.
   addColumn(db, 'profiles', 'avatar_hash TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS profiles_avatar_hash ON profiles (avatar_hash)');
   {
@@ -178,8 +167,7 @@ function applyLegacySchema(db) {
     for (const r of db.prepare('SELECT email, avatar FROM profiles WHERE avatar IS NOT NULL AND avatar_hash IS NULL').all()) set.run(avatarHash(r.avatar), r.email);
   }
 
-  // Launcher "Notifications" feed + the Discord bot's announcement source
-  // (the bot polls /api/notifications and posts anything newer than it has seen).
+  // Launcher notifications feed + Discord bot announcement source.
   db.exec(`
     CREATE TABLE IF NOT EXISTS notifications (
       id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -190,8 +178,7 @@ function applyLegacySchema(db) {
     );
   `);
 
-  // Friends + co-op invites (friends.js). One friendships row per pair with
-  // a < b, so "are A and B friends" is a single primary-key lookup either way.
+  // Friends + co-op invites; one friendships row per pair (a < b).
   db.exec(`
     CREATE TABLE IF NOT EXISTS friendships (
       a            TEXT NOT NULL,
@@ -221,10 +208,7 @@ function applyLegacySchema(db) {
     );
   `);
 
-  // Public profile id (shown as #123, lets friends add someone without a
-  // nickname) and sign-up time. Kept out of userCache/saveUser on purpose:
-  // both are written once and never by the upsert. Old accounts get their
-  // rowid as id; their created_at stays NULL (never recorded before).
+  // Public profile id (#123) and sign-up time, written once; old accounts use rowid.
   addColumn(db, 'users', 'public_id INTEGER');
   addColumn(db, 'users', 'created_at INTEGER');
   db.exec(`
@@ -232,8 +216,7 @@ function applyLegacySchema(db) {
     CREATE UNIQUE INDEX IF NOT EXISTS users_public_id ON users (public_id);
   `);
 
-  // Promoter payout details: where the monthly ruble payout goes and on which
-  // day of the month. payout_day may change once per 90 days (day_changed_at).
+  // Promoter payout details; payout_day changes once per 90 days.
   db.exec(`
     CREATE TABLE IF NOT EXISTS payout_settings (
       email          TEXT PRIMARY KEY,
@@ -249,7 +232,7 @@ function applyLegacySchema(db) {
 function runMigrations(db, list) {
   const current = db.pragma('user_version', { simple: true });
   if (current > list.length) {
-    // A rollback to older code: the schema is additive, so carry on.
+    // Rollback to older code is fine: schema is additive.
     console.warn(`[DB] schema version ${current} is newer than this code knows (${list.length})`);
     return;
   }

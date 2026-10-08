@@ -28,10 +28,7 @@ router.post('/api/create-referral', authLimiter, (req, res) => {
   res.json({ code: trimmed });
 });
 
-// Payout ledger. Every paid purchase (tier lot or sapphire pack) a referred
-// account redeemed, with the 55% ruble commission this account earned from it (paid out manually at month's end — this is just the running
-// tally). The referred account's email is half-masked — this is someone
-// else's account being surfaced to a third party.
+// Payout ledger: purchases by referred accounts with the 55% commission (paid manually). Referred email half-masked.
 router.get('/api/referral-ledger', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
@@ -48,25 +45,20 @@ router.get('/api/referral-ledger', (req, res) => {
   res.json({ items, paid, total_earned, total_paid, balance: total_earned - total_paid });
 });
 
-// "История приглашений": who this account referred, whether that account
-// verified its email and whether it bought anything yet (the point the flat
-// sapphire bonus pays out).
+// Invite history: verified email and first purchase.
 router.get('/api/referral-history', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   const items = db.getReferredUsers(user.referral_code).map((u) => ({
     email_masked: maskEmail(u.email),
     verified: u.email_verified,
-    // The referrer's sapphire bonus is paid on this account's first purchase.
+    // Referrer's bonus is paid on the first purchase.
     bought: db.hasReferralPayoutFor(u.email),
   }));
   res.json({ items });
 });
 
-// Referrer payout details: bank, phone or card, and the day of the month the
-// ruble commission is paid. The day may change once per 90 days (the first
-// pick is free). The account number goes back masked; only the admin bot
-// (/api/bot-admin/payouts) sees it in full, to actually send the money.
+// Payout details: bank, phone or card, payout day (change once per 90 days). Number returned masked; full only to admin bot.
 const PAYOUT_BANKS = new Set(['tinkoff', 'sber', 'international', 'mobile']);
 const PAYOUT_DAY_LOCK_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -79,8 +71,7 @@ function luhnOk(digits) {
   }
   return sum % 10 === 0;
 }
-// 'card' | 'phone' | null. Cards are 16-19 digits with a valid checksum,
-// phones are 10-15 digits (an optional leading +).
+// 'card' (16-19 digits, checksum) | 'phone' (10-15 digits) | null.
 function payoutAccountKind(raw) {
   const v = String(raw ?? '').replace(/[\s\-()]/g, '');
   if (/^\d{16,19}$/.test(v) && luhnOk(v)) return { kind: 'card', value: v };
@@ -98,16 +89,14 @@ function payoutSettingsView(s) {
   };
 }
 
-// Readable from the website too; changing them stays launcher-only (POST
-// below): a website login is just a password, and this is where money goes.
+// Readable from the website; changing is launcher-only (money).
 router.get('/api/payout-settings', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   res.json({ settings: payoutSettingsView(db.getPayoutSettings(user.email)) });
 });
 
-// body: { bank, account?, payout_day }. account may be left out to keep the
-// saved one (the launcher only has it masked).
+// body: { bank, account?, payout_day }; omitted account keeps the saved one.
 router.post('/api/payout-settings', profileLimiter, (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;

@@ -1,17 +1,5 @@
-// Deliberately isolated from everything under Server/ (games.js, db.js,
-// server.js, .env) — this file lives under the user's own profile, outside
-// the repo entirely, and never gets scp'd anywhere (only server.js/db.js/
-// games.js ever go to the VPS). If Server/ leaks — the local checkout, a
-// backup, or the deployed copy on the VPS itself — this secret isn't in it.
-//
-// On top of that, the stored value is DPAPI-encrypted, current-user-scoped
-// — the same technique src-tauri/src/dpapi.rs already uses for the session
-// token. The raw file alone, copied off this machine or read by a different
-// Windows account on it, doesn't decrypt; only this Windows login can.
-//
-// This exists because the user explicitly asked to persist the VPS SSH
-// passphrase here ("я осознаю риски") — isolating the blast radius from
-// "server code" is the actual ask, not refusing to store it at all.
+// Kept outside Server/ and the repo, never scp'd: a Server/ leak doesn't expose it.
+// Value is DPAPI-encrypted for the current Windows user (like dpapi.rs); the raw file alone doesn't decrypt.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -32,8 +20,7 @@ export function clearSavedPassphrase() {
 
 export function savePassphrase(value) {
   mkdirSync(SECRET_DIR, { recursive: true });
-  // Passphrase goes in over stdin, not as a -Command argument — keeps it
-  // out of the process list (ps/Task Manager show command-line args).
+  // Passphrase via stdin: keeps it out of the process list.
   const b64 = execFileSync('powershell.exe', [
     '-NoProfile', '-Command',
     `${DPAPI_PRELUDE} ` +
@@ -48,8 +35,7 @@ export function loadPassphrase() {
   if (!existsSync(SECRET_FILE)) return null;
   const b64 = readFileSync(SECRET_FILE, 'utf8').trim();
   if (!b64) return null;
-  // The blob is ciphertext, safe to pass as a plain argument (not stdin) —
-  // nothing readable in a process listing either way.
+  // Blob is ciphertext: safe as an argument.
   return execFileSync('powershell.exe', [
     '-NoProfile', '-Command',
     `${DPAPI_PRELUDE} ` +

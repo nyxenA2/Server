@@ -1,10 +1,6 @@
 'use strict';
-// Error reports from the launcher profile, and the beta-tester list.
-//   POST /api/reports               player: send diagnostics to the developers
-//   GET  /api/admin/reports[/:id]   admin: read them (x-admin-secret)
-//   DELETE /api/admin/reports/:id
-//   GET  /api/beta/ticket           player: { beta, ticket } — the ticket proves "beta" to /updater
-//   GET/POST /api/admin/beta        admin: list / { nickname|email, enabled }
+// Launcher error reports and beta testers.
+// POST /api/reports (player); GET/DELETE /api/admin/reports[/:id] (admin); GET /api/beta/ticket; GET/POST /api/admin/beta.
 const crypto = require('crypto');
 const express = require('express');
 const rateLimit = require('express-rate-limit');

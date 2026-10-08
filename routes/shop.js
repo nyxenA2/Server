@@ -3,33 +3,22 @@
 const express = require('express');
 const crypto = require('crypto');
 const db = require('../db');
-const { CYCLE_TIME, TIER_RANK, TIER_PRICE_30D } = require('../lib/config');
+const { CYCLE_TIME, TIER_RANK, TIER_LIMITS, TIER_PRICES, TIER_PRICE_30D, SAPPHIRE_PACKS } = require('../lib/config');
 const { requireAuth } = require('../lib/auth');
 const { authLimiter } = require('../lib/limiters');
 const { catalog } = require('../lib/catalog');
 
 const router = express.Router();
 
-// Referral commission: any paid purchase (a GGsel lot or a legacy FunPay
-// sapphire pack) by an account with `referred_by` set pays its referrer 55%
-// of the price in RUBLES, paid out by hand on the referrer's payout day
-// (/api/payout-settings); this only adds the ledger row. GGsel keys carry
-// their lot price (`rub`, from GGSEL_GOODS); a FunPay sapphire pack costs
-// 1 ruble per sapphire. Comp keys (source 'admin') never pay: no real
-// purchase happened.
+// Referral commission: paid purchases by a referred account pay the referrer 55% of price in rubles (payout by hand, this adds the ledger row).
+// FunPay packs cost 1 ruble per sapphire; comp keys (source 'admin') never pay.
 const REFERRAL_COMMISSION_RATE = 0.55;
-// Flat sapphire bonus for the referrer on the referred account's FIRST paid
-// purchase (no cap): a verified throwaway inbox costs nothing, a purchase
-// does. Mirrors the launcher's ReferralBonusModal.
+// Referrer's flat sapphire bonus on the referred account's first paid purchase.
 const REFERRAL_BONUS = 65;
 
 // ── GGsel (seller.ggsel.com, Digiseller-style API) ───────────────────────────
-// A buyer gets a unique code after paying; /api/activate-key accepts it and
-// maps the purchased product to a reward via GGSEL_GOODS in .env, e.g.
-//   GGSEL_GOODS={"103260470":{"type":"sapphires","cycles":100},
-//                "123":{"type":"tier_upgrade","tier":"VIP","cycles":10}}
-// (same fields as /api/admin/add-key; tier cycles are 3-day CYCLE_TIMEs,
-// 10 = 30 days). Buying N units multiplies cycles by N.
+// GGsel unique code -> reward via GGSEL_GOODS in .env, e.g. {"103260470":{"type":"sapphires","cycles":100}};
+// tier cycles are 3-day CYCLE_TIMEs; N units multiply cycles.
 const GGSEL_API = 'https://seller.ggsel.com/api_sellers/api';
 const GGSEL_CODE_RE = /^[A-Za-z0-9]{8,32}$/;
 let ggselToken = null; // { token, exp }
@@ -58,8 +47,7 @@ async function ggselAuth() {
   return ggselToken.token;
 }
 
-// Resolves a GGsel unique code to a synthetic key object, or null when the
-// code isn't a paid purchase of a product listed in GGSEL_GOODS.
+// GGsel code to synthetic key, or null if not a listed paid purchase.
 async function ggselKeyFromUniqueCode(code) {
   if (!process.env.GGSEL_API_KEY || !process.env.GGSEL_SELLER_ID) return null;
   let goods;
@@ -73,8 +61,7 @@ async function ggselKeyFromUniqueCode(code) {
     console.warn(`[GGSEL] Товар ${uc.id_goods} (заказ ${uc.inv}) не описан в GGSEL_GOODS`);
     return null;
   }
-  // The unique code alone doesn't prove the order is still paid — a refunded
-  // order (invoice_state 5) keeps its code.
+  // Refunded orders (invoice_state 5) keep their code.
   const info = await ggselFetch(`/purchase/info/${uc.inv}${q}`);
   const state = info && info.content && info.content.invoice_state;
   if (state !== 3 && state !== 4) {
@@ -94,13 +81,19 @@ async function ggselKeyFromUniqueCode(code) {
   };
 }
 
-// Public price list for the launcher's Plans page: every GGSEL_GOODS lot with
-// its reward and GGsel's own RUB/USD prices (the USD one is what GGsel really
-// charges, so the launcher never does its own currency conversion).
+// Everything the launcher shows as a price or quota; it keeps no copy of these.
+const PRICES = {
+  tiers: TIER_PRICES,
+  sapphire_packs: SAPPHIRE_PACKS,
+  limits: { FREE: TIER_LIMITS.FREE, VIP: TIER_LIMITS.VIP, PRO: TIER_LIMITS.PRO, MAX: TIER_LIMITS.MAX },
+  referral_rate: REFERRAL_COMMISSION_RATE,
+};
+
+// Public price list for the Plans page: GGSEL_GOODS lots with GGsel's RUB/USD prices.
 const SHOP_TTL = 60 * 60 * 1000;
 let shopCache = null; // { at, lots }
 router.get('/api/shop', async (_req, res) => {
-  if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return res.json({ lots: shopCache.lots, rentals: RENTAL_PRICES });
+  if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return res.json({ lots: shopCache.lots, rentals: RENTAL_PRICES, prices: PRICES });
   try {
     const goods = JSON.parse(process.env.GGSEL_GOODS || '{}');
     const token = await ggselAuth();
@@ -118,11 +111,11 @@ router.get('/api/shop', async (_req, res) => {
         ...goods[String(row.id_goods)],
       }));
     shopCache = { at: Date.now(), lots };
-    res.json({ lots, rentals: RENTAL_PRICES });
+    res.json({ lots, rentals: RENTAL_PRICES, prices: PRICES });
   } catch (e) {
     console.error('[SHOP]', e.message);
-    if (shopCache) return res.json({ lots: shopCache.lots, rentals: RENTAL_PRICES });
-    res.status(502).json({ error: 'Shop unavailable', rentals: RENTAL_PRICES });
+    if (shopCache) return res.json({ lots: shopCache.lots, rentals: RENTAL_PRICES, prices: PRICES });
+    res.status(502).json({ error: 'Shop unavailable', rentals: RENTAL_PRICES, prices: PRICES });
   }
 });
 
@@ -139,9 +132,7 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
   console.log(`[KEY] Активация: "${key_code.slice(0, 4)}…" для ${user.email}`);
   let key = db.getKey(key_code);
   if (!key && GGSEL_CODE_RE.test(String(raw).trim())) {
-    // Not one of our keys — maybe a GGsel purchase's unique code, entered in
-    // the same launcher field. Turned into a synthetic single-use key named
-    // after the GGsel order, so the keys table itself blocks a second redeem.
+    // Maybe a GGsel code: synthetic single-use key named after the order blocks a second redeem.
     try {
       key = await ggselKeyFromUniqueCode(String(raw).trim());
     } catch (e) {
@@ -156,16 +147,13 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
   res.json({ message: 'Activated', tier: r.saved.tier, sapphires: r.saved.sapphires });
 });
 
-// Sources where a real payment happened; their keys carry its price in `rub`.
+// Sources with real payment; keys carry price in `rub`.
 const PAID_SOURCES = new Set(['ggsel', 'stars', 'crypto', 'skins', 'wallet']);
 
-// Applies a key's reward to the account (and the referral payout) in one
-// transaction. Shared by /api/activate-key and the payment webhooks (pay.js),
-// which redeem a synthetic single-use key named after their order.
+// Apply a key's reward and referral payout in one transaction (activate-key and pay.js webhooks).
 // Returns { saved } or { error }.
 function redeemKey(email, key) {
-  // Re-read: a GGsel lookup or a webhook can come seconds after the caller
-  // read the user, and saving an older copy would roll back what changed meanwhile.
+  // Re-read: saving an older copy would roll back changes.
   const user = { ...db.getUserByEmail(email) };
   const alreadyUsedByMe = Array.isArray(key.used_by) && key.used_by.includes(user.email);
   const isValid = key.type === 'multi_use' ? !alreadyUsedByMe : !key.used;
@@ -178,13 +166,12 @@ function redeemKey(email, key) {
     const duration    = (key.cycles || 1) * CYCLE_TIME;
     const currentRank = TIER_RANK[user.tier] ?? 0;
     const newRank     = TIER_RANK[newTier]   ?? 0;
-    // STAFF has no exp_date: a key would turn it into an expiring public plan.
+    // STAFF has no exp_date.
     if (user.tier === 'STAFF')
       return { error: 'STAFF account: tier keys do not apply' };
     const now = Date.now();
     const currentActive = user.exp_date && user.exp_date > now;
-    // A lower-rank key while a higher tier is still running would silently
-    // downgrade the account — reject instead of wasting/misusing the key.
+    // Lower rank while higher tier runs would downgrade: reject.
     if (newRank < currentRank && currentActive)
       return { error: `Already on a higher tier (${user.tier}) until it expires` };
     if (!currentActive) {
@@ -192,8 +179,7 @@ function redeemKey(email, key) {
     } else if (newRank === currentRank) {
       user.exp_date += duration;
     } else {
-      // Upgrade: the days left on the cheaper tier are converted at the price
-      // ratio — extending them 1:1 sold e.g. a year of VIP as a year of MAX.
+      // Upgrade converts remaining days at the price ratio.
       const left = user.exp_date - now;
       const rate = (TIER_PRICE_30D[user.tier] ?? 0) / (TIER_PRICE_30D[newTier] ?? Infinity);
       user.exp_date = now + duration + Math.floor(left * rate);
@@ -223,7 +209,7 @@ function redeemKey(email, key) {
         sapphires: reward === 'sapphires' ? (key.cycles || 0) : 0,
         commission,
         key_code: key.code,
-        // What was bought, formatted by the launcher: 'sapphires:<n>' or 'tier:<TIER>:<days>'.
+        // 'sapphires:<n>' or 'tier:<TIER>:<days>'.
         item: reward === 'sapphires' ? `sapphires:${key.cycles || 0}` : `tier:${key.tier}:${(key.cycles || 0) * 3}`,
         bonus: db.hasReferralPayoutFor(user.email) ? 0 : REFERRAL_BONUS,
       };
@@ -235,18 +221,13 @@ function redeemKey(email, key) {
   return { saved };
 }
 
-// Plans are sold only for real money now (GGsel lots, redeemed through
-// /api/activate-key). Kept as a route so older launchers get a readable error.
+// Plans sell for real money only; kept for a readable error on old launchers.
 router.post('/api/redeem-sapphires', (_req, res) => {
   res.status(410).json({ error: 'Тарифы теперь покупаются за рубли на GGsel — обнови лаунчер' });
 });
 
-// Sapphire-paid temporary access to a gated section, independent of tier and
-// activation quota (games:install skips confirm-activation for these — see
-// NovaLauncher's engine.rs "games:rent"). Prices mirror the section's
-// entry tier: adult (VIP+) cheapest, exclusive (MAX+) priciest.
-// days: 0 = bought forever — stored as a rental that never expires, so every
-// existing "expires_at > now" access check covers it with no schema change.
+// Sapphire-paid temporary access, independent of tier/quota (games:install skips confirm-activation).
+// Prices follow the section's entry tier. days: 0 = forever (never-expiring rental).
 const FOREVER_DAYS = 0;
 const FOREVER_AT = 253402300799000; // 9999-12-31
 const RENTAL_PRICES = {
@@ -268,8 +249,7 @@ router.post('/api/rent-game', authLimiter, (req, res) => {
   const priceTable = RENTAL_PRICES[section];
   if (!priceTable || !priceTable[days])
     return res.status(400).json({ error: 'Invalid section/days' });
-  // Name and section come from the real catalog, never the client, so a
-  // spoofed section can't rent an exclusive game at the 18+ price.
+  // Name and section come from the catalog, not the client.
   const game = catalog.RENTAL_GAMES[section].find(g => g.id === gameId);
   if (!game) return res.status(400).json({ error: 'Game not found in section' });
 

@@ -1,49 +1,22 @@
 'use strict';
-// Direct payments from the launcher's Plans page, next to the GGsel lots:
-//   stars  — Telegram Stars, an invoice link from our own bot (Bot API, XTR)
-//   crypto — Crypto Pay (@CryptoBot): USDT/TON/BTC, invoice priced in RUB
-//   skins  — Skinsback: the buyer trades Steam items, we get their RUB value
-//
-// Flow: POST /api/pay/create makes an `orders` row and returns the provider's
-// payment URL; the provider's webhook marks it paid and redeems a synthetic
-// single-use key `PAY:<order id>` through shop.js redeemKey, so the reward,
-// the tier-upgrade math and the referral commission are exactly the GGsel ones,
-// and the keys table blocks a second redeem of the same order.
-//
-// .env (a method is offered only when its keys are set):
-//   TELEGRAM_BOT_TOKEN=          from @BotFather; webhook is registered on start
-//   RUB_PER_STAR=1.66            rubles a buyer pays for one Star (100 Stars = $1.99)
-//   STARS_MARKUP=1.2             Stars prices are this much above the ruble price
-//                                (covers Telegram's cut: a sapphire is 1.2 ₽ there, not 1 ₽)
-//   CRYPTO_PAY_TOKEN=            from @CryptoBot → Crypto Pay → Create App;
-//                                set its webhook to <PUBLIC_API_URL>/api/pay/crypto/webhook
-//   CRYPTO_PAY_TESTNET=0         1 = testnet-pay.crypt.bot
-//   SKINSBACK_SHOP_ID=, SKINSBACK_SECRET=   Skinsback project Client ID / Secret
-//   PUBLIC_API_URL=https://api.grimunlocked.cc
-//   wallet — own wallets, no processor: see lib/wallet.js for its .env keys.
+// Direct payments: stars (Telegram), crypto (@CryptoBot), skins (Skinsback), wallet (lib/wallet.js).
+// A paid webhook redeems the synthetic key PAY:<order id> via shop.js redeemKey.
+// .env keys: TELEGRAM_BOT_TOKEN, RUB_PER_STAR, STARS_MARKUP, CRYPTO_PAY_TOKEN,
+// CRYPTO_PAY_TESTNET, SKINSBACK_SHOP_ID, SKINSBACK_SECRET, PUBLIC_API_URL.
 const express = require('express');
 const crypto = require('crypto');
 const db = require('../db');
-const { TIER_RANK } = require('../lib/config');
-const { requireAuth, isAdmin } = require('../lib/auth');
+const { TIER_RANK, TIER_PRICES, SAPPHIRE_PACKS, PUBLIC_API } = require('../lib/config');
+const { requireAuth, isAdmin, safeEqual } = require('../lib/auth');
 const wallet = require('../lib/wallet');
 const { authLimiter } = require('../lib/limiters');
 const { redeemKey } = require('./shop');
 
 const router = express.Router();
 const env = (k) => process.env[k] || '';
-const PUBLIC_API_URL = () => env('PUBLIC_API_URL') || 'https://api.grimunlocked.cc';
 const RUB_PER_STAR = () => Number(env('RUB_PER_STAR')) || 1.66;
 const STARS_MARKUP = () => Number(env('STARS_MARKUP')) || 1.2;
 
-// Rubles. Mirrors TIER_LOTS in scripts/ggsel-lots.js and PLANS in the launcher's
-// SubscriptionPage.tsx. A sapphire costs one ruble, like the GGsel packs.
-const TIER_PRICES = {
-  VIP: { 30: 159, 90: 405, 180: 716, 360: 1240 },
-  PRO: { 30: 299, 90: 762, 180: 1346, 360: 2332 },
-  MAX: { 30: 449, 90: 1145, 180: 2021, 360: 3502 },
-};
-const SAPPHIRE_PACKS = [100, 250, 500];
 
 // 'tier:VIP:30' | 'sapphires:250' -> { rub, reward, title } or null.
 function itemOf(id) {
@@ -69,8 +42,7 @@ function methods() {
 }
 const methodOn = (method, network) => (method === 'wallet' ? !!methods().wallet[network] : methods()[method] === true);
 
-// A wallet order's amount is locked for this long; a payment arriving later is
-// still credited, at the locked amount, until WALLET_WATCH_MS.
+// Quote lock; later payments still count until WALLET_WATCH_MS.
 const WALLET_QUOTE_MS = 60 * 60 * 1000;
 const WALLET_WATCH_MS = 24 * 60 * 60 * 1000;
 const WALLET_POLL_GAP_MS = Number(env('WALLET_POLL_GAP_MS')) || 1100;
@@ -94,9 +66,7 @@ const stmt = {
   refUsed: sql.prepare('SELECT 1 FROM orders WHERE method = ? AND provider_ref = ?'),
 };
 
-// Redeems a paid order once. `paidRub` is what the provider says arrived:
-// Skinsback lets the buyer trade more or less than the price, so less than the
-// price becomes sapphires (1 per ruble) and anything above it is added on top.
+// Underpaid becomes sapphires (1 per ruble), overpaid adds extra sapphires.
 function fulfil(order, paidRub) {
   if (!order || order.status !== 'pending') return;
   const item = itemOf(order.item);
@@ -114,9 +84,7 @@ function fulfil(order, paidRub) {
     const r = redeemKey(order.email, { reward_type: null, used: false, used_by: [], source: order.method, ...k, tier: k.tier ?? null });
     if (r.error) errors.push(r.error);
   }
-  // A redeem can only fail when the account changed since the order was made
-  // (e.g. a higher tier bought elsewhere meanwhile): the money is in, so the
-  // order is kept as 'failed' for support to settle by hand.
+  // Money is in but redeem failed: keep 'failed' for manual support.
   stmt.finish.run({
     id: order.id, status: errors.length ? 'failed' : 'paid', paid_rub: paidRub,
     error: errors.join('; ') || null, paid_at: Date.now(),
@@ -125,34 +93,28 @@ function fulfil(order, paidRub) {
 }
 
 // ── providers ────────────────────────────────────────────────────────────────
+async function post(url, headers, body) {
+  const r = await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) });
+  return r.json();
+}
+const postJson = (url, body, headers = {}) => post(url, { 'Content-Type': 'application/json', ...headers }, JSON.stringify(body));
+
 async function telegram(method, body) {
-  const r = await fetch(`https://api.telegram.org/bot${env('TELEGRAM_BOT_TOKEN')}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10000),
-  });
-  const j = await r.json();
+  const j = await postJson(`https://api.telegram.org/bot${env('TELEGRAM_BOT_TOKEN')}/${method}`, body);
   if (!j.ok) throw new Error(`Telegram ${method}: ${j.description}`);
   return j.result;
 }
-// The webhook's secret_token header, derived from the bot token so there's no extra .env value.
+// Derived from the bot token: no extra .env value.
 const telegramSecret = () => crypto.createHash('sha256').update('tg-webhook:' + env('TELEGRAM_BOT_TOKEN')).digest('hex');
 
 async function cryptoPay(method, body) {
   const host = env('CRYPTO_PAY_TESTNET') === '1' ? 'testnet-pay.crypt.bot' : 'pay.crypt.bot';
-  const r = await fetch(`https://${host}/api/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Crypto-Pay-API-Token': env('CRYPTO_PAY_TOKEN') },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10000),
-  });
-  const j = await r.json();
+  const j = await postJson(`https://${host}/api/${method}`, body, { 'Crypto-Pay-API-Token': env('CRYPTO_PAY_TOKEN') });
   if (!j.ok) throw new Error(`Crypto Pay ${method}: ${j.error?.name || JSON.stringify(j.error)}`);
   return j.result;
 }
 
-// Skinsback signature: ksort, "key:value;" for every scalar except sign, HMAC-SHA1 with the secret.
+// Sorted "key:value;" scalars except sign, HMAC-SHA1.
 function skinsbackSign(params) {
   const s = Object.keys(params)
     .sort()
@@ -165,13 +127,7 @@ function skinsbackSign(params) {
 async function skinsback(params) {
   const body = { ...params, shopid: env('SKINSBACK_SHOP_ID') };
   body.sign = skinsbackSign(body);
-  const r = await fetch('https://skinsback.com/api.php', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams(body),
-    signal: AbortSignal.timeout(10000),
-  });
-  const j = await r.json();
+  const j = await post('https://skinsback.com/api.php', { 'Content-Type': 'application/x-www-form-urlencoded' }, new URLSearchParams(body));
   if (j.status !== 'success') throw new Error(`Skinsback: ${j.error_message || j.error_code || 'error'}`);
   return j;
 }
@@ -190,7 +146,7 @@ router.post('/api/pay/create', authLimiter, async (req, res) => {
   if (!item) return res.status(400).json({ error: 'Unknown item' });
   const { network } = req.body;
   if (!methodOn(method, network)) return res.status(400).json({ error: 'Payment method unavailable' });
-  // Same rule redeemKey enforces, checked before taking money for it.
+  // Same rule as redeemKey, checked before charging.
   if (item.reward.type === 'tier_upgrade') {
     if (user.tier === 'STAFF') return res.status(400).json({ error: 'STAFF account: tier keys do not apply' });
     const active = user.exp_date && user.exp_date > Date.now();
@@ -229,7 +185,7 @@ router.post('/api/pay/create', authLimiter, async (req, res) => {
         order_id: order.id,
         currency: 'rub',
         min_amount: item.rub,
-        result_url: `${PUBLIC_API_URL()}/api/pay/skins/webhook`,
+        result_url: `${PUBLIC_API}/api/pay/skins/webhook`,
       });
       stmt.setRef.run(String(r.transaction_id), order.id);
       url = r.url;
@@ -242,14 +198,12 @@ router.post('/api/pay/create', authLimiter, async (req, res) => {
   }
 });
 
-// Own-wallet order: lock an amount, hand out the address. TON gets a fresh
-// subwallet per order; TRC20 shares this week's address, told apart by amount.
+// TON: subwallet per order. TRC20: shared address, unique amount.
 async function createWalletOrder(res, order, network) {
   const perOrder = network !== 'usdt_trc20';
   try {
     let address = perOrder ? null : wallet.tronAddressNow();
-    // A week, not WALLET_WATCH_MS: a stale unpaid order must not lend its amount
-    // to a new one, or its late payment would credit the wrong buyer.
+    // 7x watch window: stale orders must not share an amount.
     const taken = perOrder ? new Set() : new Set(stmt.takenOn.all(address, Date.now() - 7 * WALLET_WATCH_MS).map((r) => r.pay_units));
     const units = await wallet.quote(network, order.rub, taken);
     stmt.insertWallet.run({ ...order, network, pay_address: address, pay_units: units, per_order: perOrder ? 1 : 0 });
@@ -273,10 +227,7 @@ async function createWalletOrder(res, order, network) {
   }
 }
 
-// Every 20 s: look at pending wallet orders. A per-order TON address is paid
-// once its balance reaches the amount (or, after the quote expires, with
-// whatever arrived: less than the price becomes sapphires in fulfil). TRC20
-// matches confirmed transfers of the exact unique amount; each txid pays once.
+// TON paid at 99% of amount; TRC20 matched by exact amount, txid once.
 let watching = false;
 async function watchWallets() {
   if (watching) return;
@@ -316,13 +267,13 @@ async function watchWallets() {
   }
 }
 
-// Highest TON subwallet index handed out, for scripts/ton-wallet.mjs sweep.
+// For scripts/ton-wallet.mjs sweep.
 router.get('/api/admin/wallet-index', (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   res.json({ last_index: stmt.lastIndex.get().n });
 });
 
-// The launcher polls this while the payment page is open.
+// Launcher polls this.
 router.post('/api/pay/order', (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
@@ -331,11 +282,9 @@ router.post('/api/pay/order', (req, res) => {
   res.json({ status: o.status, item: o.item, paid_rub: o.paid_rub });
 });
 
-// Telegram Bot API updates: confirm the pre-checkout, redeem on successful_payment.
+// Pre-checkout confirm, then redeem.
 router.post('/api/pay/telegram/webhook', async (req, res) => {
-  const got = Buffer.from(req.get('x-telegram-bot-api-secret-token') || '');
-  const want = Buffer.from(telegramSecret());
-  if (!env('TELEGRAM_BOT_TOKEN') || got.length !== want.length || !crypto.timingSafeEqual(got, want)) return res.status(403).end();
+  if (!env('TELEGRAM_BOT_TOKEN') || !safeEqual(req.get('x-telegram-bot-api-secret-token'), telegramSecret())) return res.status(403).end();
   res.json({ ok: true }); // ack first: Telegram retries anything slow
   const u = req.body;
   try {
@@ -351,8 +300,7 @@ router.post('/api/pay/telegram/webhook', async (req, res) => {
     if (p && p.currency === 'XTR') {
       const o = stmt.get.get(p.invoice_payload);
       if (o) {
-        db.raw.prepare('UPDATE orders SET provider_ref = ? WHERE id = ?').run(p.telegram_payment_charge_id, o.id);
-        // Stars arrive in full or not at all: the paid amount is the order's.
+        stmt.setRef.run(p.telegram_payment_charge_id, o.id);
         fulfil(o, p.total_amount >= starsFor(o.rub) ? o.rub : 0);
       }
     }
@@ -361,27 +309,23 @@ router.post('/api/pay/telegram/webhook', async (req, res) => {
   }
 });
 
-// Crypto Pay: HMAC-SHA256 of the raw body, keyed with SHA256(token).
+// HMAC-SHA256 of raw body keyed by SHA256(token).
 router.post('/api/pay/crypto/webhook', (req, res) => {
-  const sig = Buffer.from(String(req.get('crypto-pay-api-signature') || ''), 'hex');
   const key = crypto.createHash('sha256').update(env('CRYPTO_PAY_TOKEN')).digest();
-  const want = crypto.createHmac('sha256', key).update(req.rawBody || '').digest();
-  if (!env('CRYPTO_PAY_TOKEN') || sig.length !== want.length || !crypto.timingSafeEqual(sig, want)) return res.status(403).end();
+  const want = crypto.createHmac('sha256', key).update(req.rawBody || '').digest('hex');
+  if (!env('CRYPTO_PAY_TOKEN') || !safeEqual(String(req.get('crypto-pay-api-signature')).toLowerCase(), want)) return res.status(403).end();
   const inv = req.body.payload;
   if (req.body.update_type === 'invoice_paid' && inv?.status === 'paid') {
     const o = stmt.get.get(String(inv.payload || ''));
-    // The invoice is priced in RUB, so a paid one is the order's full price.
     if (o && o.method === 'crypto' && o.provider_ref === String(inv.invoice_id)) fulfil(o, o.rub);
   }
   res.json({ ok: true });
 });
 
-// Skinsback result URL (form POST). 'in_hold' waits for 'hold_approved'.
+// 'in_hold' waits for 'hold_approved'.
 router.post('/api/pay/skins/webhook', express.urlencoded({ extended: true }), (req, res) => {
   const b = req.body;
-  const sign = Buffer.from(String(b.sign || ''));
-  const want = Buffer.from(skinsbackSign(b));
-  if (!env('SKINSBACK_SECRET') || sign.length !== want.length || !crypto.timingSafeEqual(sign, want)) return res.status(403).end();
+  if (!env('SKINSBACK_SECRET') || !safeEqual(b.sign, skinsbackSign(b))) return res.status(403).end();
   const o = stmt.get.get(String(b.order_id || ''));
   if (o && o.method === 'skins') {
     if (b.status === 'success' || b.status === 'hold_approved') {
@@ -394,7 +338,6 @@ router.post('/api/pay/skins/webhook', express.urlencoded({ extended: true }), (r
   res.json({ status: 'success' });
 });
 
-// Point the bot's webhook at us on start (idempotent on Telegram's side).
 function startPayments() {
   const n = wallet.networks();
   if (n.ton || n.usdt_trc20) setInterval(watchWallets, 20 * 1000);
@@ -404,7 +347,7 @@ function startPayments() {
 function registerTelegramWebhook() {
   if (!env('TELEGRAM_BOT_TOKEN')) return;
   telegram('setWebhook', {
-    url: `${PUBLIC_API_URL()}/api/pay/telegram/webhook`,
+    url: `${PUBLIC_API}/api/pay/telegram/webhook`,
     secret_token: telegramSecret(),
     allowed_updates: ['message', 'pre_checkout_query'],
   })

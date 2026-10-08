@@ -20,14 +20,12 @@ router.post('/api/admin/add-key', adminLimiter, (req, res) => {
     return res.status(400).json({ error: 'tier required for tier_upgrade' });
   if (type === 'multi_use' && !reward_type)
     return res.status(400).json({ error: 'reward_type required for multi_use' });
-  // "cycles" doubles as the sapphire amount for type 'sapphires'.
+  // "cycles" is the amount for type 'sapphires'.
   if (type === 'sapphires' && !cycles)
     return res.status(400).json({ error: 'cycles (sapphire amount) required for sapphires' });
   if (cycles !== undefined && (!Number.isInteger(cycles) || cycles < 1))
     return res.status(400).json({ error: 'cycles must be a positive integer' });
-  // 'admin' (default) = a comp/goodwill key: no referral commission. Pass
-  // source: 'funpay' only for a key that is an actual paid sapphire pack, so a
-  // forgotten field never pays a referrer real rubles for a gift.
+  // Default source 'admin' = comp key, no commission; 'funpay' only for real paid packs.
   const validSources = ['funpay', 'admin'];
   if (source !== undefined && !validSources.includes(source))
     return res.status(400).json({ error: `Invalid source. Valid: ${validSources.join(', ')}` });
@@ -60,10 +58,7 @@ router.post('/api/admin/revoke-user', adminLimiter, (req, res) => {
   res.json({ success: true });
 });
 
-// Instant reset of every user's activation quota for the current 3-day
-// cycle — the same thing that happens per-user automatically once their
-// CYCLE_TIME elapses, just triggered for everyone right now instead of
-// waiting on each user's own clock.
+// Reset everyone's activation quota now.
 router.post('/api/admin/reset-activations', adminLimiter, (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   const count = db.resetAllActivationCycles();
@@ -71,11 +66,7 @@ router.post('/api/admin/reset-activations', adminLimiter, (req, res) => {
   res.json({ success: true, count });
 });
 
-// Re-reads games.js (and rebuilds catalog.DEPOT_OWNER/KNOWN_APP_IDS/etc from it) into
-// the running process without a pm2 restart — scripts/add-game.mjs edits
-// games.js locally, this is the other half: scp it up, hit this, done. The
-// actual game files (storage/lua, storage/manifests) still need scp'ing
-// separately — this only reloads the metadata that points at them.
+// Reload games.js into the running process (no pm2 restart). Game files still need scp.
 router.post('/api/admin/reload-games', adminLimiter, (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   try {

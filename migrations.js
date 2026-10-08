@@ -1,22 +1,11 @@
 'use strict';
-// Schema changes made after 2026-10-04, oldest first. Never edit or reorder an
-// entry that has shipped: a database remembers how many it has run
-// (PRAGMA user_version) and runs only the ones after that.
-//
-// Add a change by appending:
-//   {
-//     name: 'users.nickname_color',
-//     up: (db) => db.exec('ALTER TABLE users ADD COLUMN nickname_color TEXT'),
-//   },
-// `up` runs inside a transaction: if it throws, nothing is applied and the
-// server refuses to start instead of running on a half-migrated database.
+// Changes after 2026-10-04, oldest first. Never edit shipped entries (PRAGMA user_version).
+// Append { name, up: (db) => db.exec(...) }; up runs in a transaction, failure aborts start.
 const store = require('./lib/gamesStore');
 
 module.exports = [
   {
-    // The catalog moves from games.js into SQLite. An empty database takes its first
-    // catalog from games.js (the live file on the VPS), else catalog.snapshot.json.
-    // games.js itself is not touched: it stays as an unused fallback for a rollback.
+    // Catalog moves to SQLite: seeded from games.js, else catalog.snapshot.json.
     name: 'games-catalog',
     up: (db) => {
       store.createTables(db);
@@ -25,14 +14,12 @@ module.exports = [
     },
   },
   {
-    // What a referral commission was paid for, now that tiers pay one too.
+    // What a referral commission was paid for.
     name: 'referral_payouts.item',
     up: (db) => db.exec('ALTER TABLE referral_payouts ADD COLUMN item TEXT'),
   },
   {
-    // Discord personal cabinets (a private thread per Discord user), the event
-    // queue the bot polls to post into them, paid-out referral money, and the
-    // last self-service hardware reset.
+    // Discord cabinets, bot event queue, referral payouts, hardware reset.
     name: 'discord-cabinets',
     up: (db) => db.exec(`
       CREATE TABLE discord_cabinets (
@@ -66,14 +53,12 @@ module.exports = [
     `),
   },
   {
-    // The cabinet moved from Discord to the website (same day): its thread
-    // registry and event queue go.
+    // Cabinet moved to the website: drop thread registry and event queue.
     name: 'drop-discord-cabinets',
     up: (db) => db.exec('DROP TABLE discord_cabinets; DROP TABLE discord_events;'),
   },
   {
-    // Error reports players send from the launcher profile, and the accounts that
-    // get launcher updates before everyone else (the beta channel).
+    // Launcher error reports and beta-channel accounts.
     name: 'reports-and-beta',
     up: (db) => db.exec(`
       CREATE TABLE reports (
@@ -93,8 +78,7 @@ module.exports = [
     `),
   },
   {
-    // IPs each account registers/logs in from, to flag self-referral cashback
-    // (a referrer and its "referred" buyer on one IP) before paying it out.
+    // Login IPs per account, to flag self-referral.
     name: 'account_ips',
     up: (db) => db.exec(`
       CREATE TABLE account_ips (
@@ -107,9 +91,7 @@ module.exports = [
     `),
   },
   {
-    // Launcher devices replace the MachineGuid binding: up to MAX_DEVICES per
-    // account, each a random id the launcher keeps DPAPI-sealed. `id` is the
-    // sha256 of that secret (it rides in the JWT as `did`).
+    // Launcher devices (MAX_DEVICES per account); `id` = sha256 of the sealed secret (JWT `did`).
     name: 'devices',
     up: (db) => db.exec(`
       CREATE TABLE devices (
@@ -123,21 +105,17 @@ module.exports = [
     `),
   },
   {
-    // games.network / games.join_args: Photon games share a room code through
-    // the lobby (see gamesStore.js). createTables adds whatever is missing.
+    // games.network / join_args for Photon room codes.
     name: 'games.network',
     up: (db) => store.createTables(db),
   },
   {
-    // games.lobby: a lobby can be made for the game (see gamesStore.js).
+    // games.lobby: lobby allowed for the game.
     name: 'games.lobby',
     up: (db) => store.createTables(db),
   },
   {
-    // Direct payments (routes/pay.js): Telegram Stars, Crypto Pay, Skinsback,
-    // own wallets (lib/wallet.js). status: pending -> paid | failed. paid_rub
-    // is what the provider reported. Wallet orders: network, the address and
-    // amount (smallest units) asked for, and the TON subwallet index.
+    // Direct payments (pay.js); status pending -> paid | failed; wallet fields.
     name: 'orders',
     up: (db) => db.exec(`
       CREATE TABLE orders (
@@ -160,5 +138,10 @@ module.exports = [
       CREATE INDEX idx_orders_email ON orders (email);
       CREATE UNIQUE INDEX idx_orders_ref ON orders (method, provider_ref);
     `),
+  },
+  {
+    // users.referred_by: referral lookups by code.
+    name: 'users.referred_by',
+    up: (db) => db.exec('CREATE INDEX idx_users_referred_by ON users (referred_by)'),
   },
 ];

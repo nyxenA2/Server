@@ -1,22 +1,18 @@
-// P2P lobby rooms + WebRTC signaling (SDP/ICE relay) + TURN credentials.
-// Mounted from server.js next to friends.js and reuses its SSE stream
-// (/api/events): room changes and signaling arrive as events, the client
-// answers with plain POSTs. Rooms live in process memory only — a restart
-// empties them and clients simply re-create (same trade-off as presence).
-//
-// Identity outward is the nickname only; emails never leave the server.
+// P2P lobby rooms + WebRTC signaling + TURN credentials.
+// Rides friends.js SSE; clients answer via POST. Rooms in memory only. Identity outward: nickname.
 const crypto    = require('crypto');
 const rateLimit = require('express-rate-limit');
 const { WebSocketServer } = require('ws');
 const { userFromBearer } = require('./lib/auth');
 const { inUseElsewhere } = require('./lib/sessions');
+const { PUBLIC_HOST } = require('./lib/config');
 
 const MAX_ROOMS        = 500;
 const MAX_ROOM_PLAYERS = 16;
 const MAX_SIGNAL_BYTES = 8 * 1024;
 const KINDS            = new Set(['offer', 'answer', 'ice', 'hello']); // hello: "my answer side is up, (re)send your offer"
 const MODES            = new Set(['off', 'net', 'game']);
-// What a member's own launcher reports about its lobby network, so the others can say why there is no link.
+// Member-reported lobby network state.
 const NET_STATES       = new Set(['off', 'starting', 'ready', 'adapter', 'error']);
 const CODE_RE          = /^[A-Za-z0-9_-]{1,32}$/; // a Photon room code shared in a lobby
 const TURN_TTL_S       = 3600;
@@ -32,24 +28,22 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     id: r.id, appId: r.appId, game: gameName(r.appId), name: r.name,
     host: nickOf(r.host), players: r.members.size, max: r.max,
     members: [...r.members].map(nickOf),
-    // Stable per-member slot = last octet of the virtual LAN address (10.77.0.<slot>).
+    // Per-member slot: last octet of 10.77.0.<slot>.
     slots: Object.fromEntries([...r.members].map((m) => [nickOf(m), r.slots.get(m)])),
     avatars: Object.fromEntries([...r.members].map((m) => [nickOf(m), avatarUrl(m)])),
-    // Host-controlled: 'off' | 'net' (virtual LAN only) | 'game' (LAN + game patch). Every member's launcher follows it.
+    // Host-set: 'off' | 'net' | 'game'; members follow.
     mode: r.mode,
-    // Photon games: the in-game room code a member shared ('' = none yet), and
-    // the catalog's launch options that open the game into it ({code}), if any.
+    // Photon: shared in-game room code ('' = none) and catalog launch args ({code}).
     network: gameNetwork(r.appId)?.network ?? null,
     joinArgs: gameNetwork(r.appId)?.joinArgs ?? null,
     code: r.code,
-    // Each member's own network state (NET_STATES); a member missing here hasn't reported (older launcher).
+    // Member network state (NET_STATES); missing = older launcher.
     net: Object.fromEntries([...r.members].filter((m) => r.net.has(m)).map((m) => [nickOf(m), r.net.get(m)])),
   });
   const freeSlot = (r) => { const used = new Set(r.slots.values()); let n = 1; while (used.has(n)) n++; return n; };
   const broadcast = (r, event, except) => { for (const m of r.members) if (m !== except) send(m, event); };
 
-  // Host leaving closes the room: only the host sets the network mode and
-  // starts the game for everyone, and a lobby nobody can steer is no use.
+  // Host leaving closes the room: only the host steers it.
   function leave(email) {
     const r = rooms.get(roomOf.get(email));
     roomOf.delete(email);
@@ -79,7 +73,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ rooms: [...rooms.values()].filter((r) => !appId || r.appId === appId).map(view) });
   });
 
-  // The caller's own room (launcher restart / second device), or null.
+  // Caller's own room, or null.
   app.get('/api/rooms/me', (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -92,7 +86,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     if (!user) return;
     const appId = String(req.body?.appId ?? '');
     if (!gameName(appId)) return res.status(400).json({ error: 'Неизвестная игра' });
-    // A lobby only makes sense for a game with an online mode.
+    // Lobby needs a game with online mode.
     if (!isOnlineGame(appId)) {
       return res.status(400).json({ error: gameNetwork(appId)?.network === 'addon'
         ? 'Эта игра играется по сети через «Дополнение» на её странице, лобби не нужно'
@@ -125,9 +119,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ room: view(r) });
   });
 
-  // A member asks a friend into the room from the launcher's friends list. The
-  // friend gets a `room_invite` event (a toast with a Join button); joining is the
-  // normal /join, so a room that has closed or filled up since just answers 404/409.
+  // Invite a friend: `room_invite` event; join is the normal /join (404/409 if gone).
   app.post('/api/rooms/invite', roomLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -144,7 +136,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ success: true });
   });
 
-  // Host switches the game network mode for the whole room; members get the new room view.
+  // Host sets the network mode for the room.
   app.post('/api/rooms/mode', roomLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -157,7 +149,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ room: view(r) });
   });
 
-  // A member's launcher reports its own lobby network state; the others get the new room view.
+  // Member reports its network state.
   app.post('/api/rooms/net', signalLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -171,8 +163,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ room: view(r) });
   });
 
-  // Any member shares the in-game room code of a Photon game ('' clears it);
-  // everyone else gets the new room view.
+  // Member shares the Photon room code ('' clears).
   app.post('/api/rooms/code', roomLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -186,8 +177,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ room: view(r) });
   });
 
-  // Host: "start the game" for everyone — each member's launcher launches it
-  // (when its own network and game patch are ready, else it says so).
+  // Host starts the game for everyone.
   app.post('/api/rooms/launch', roomLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -205,7 +195,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ success: true });
   });
 
-  // SDP / ICE relay. Only between members of the sender's own room.
+  // SDP/ICE relay between room members only.
   app.post('/api/rooms/signal', signalLimiter, (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
@@ -220,13 +210,11 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ success: true });
   });
 
-  // Ephemeral coturn credentials (use-auth-secret). Empty list of TURN
-  // servers until TURN_SECRET is configured — clients then rely on STUN and
-  // the UDP relay from friends.js.
+  // Ephemeral coturn credentials; empty until TURN_SECRET is set.
   app.get('/api/rooms/ice', (req, res) => {
     const user = requireAuth(req, res);
     if (!user) return;
-    const host = process.env.TURN_HOST || 'api.grimunlocked.cc';
+    const host = process.env.TURN_HOST || PUBLIC_HOST;
     const iceServers = [{ urls: `stun:${host}:3478` }];
     const secret = process.env.TURN_SECRET;
     if (secret) {
@@ -237,17 +225,13 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ ttl: TURN_TTL_S, iceServers });
   });
 
-  // Polled by the Discord bot (the VPS can't reach Discord, so the bot pulls).
+  // Polled by the Discord bot (VPS can't reach Discord).
   app.get('/api/discord/rooms', (req, res) => {
     if (!isDiscordBot(req)) return res.status(403).json({ error: 'forbidden' });
     res.json({ rooms: [...rooms.values()].map(view) });
   });
 
-  // Members whose launcher vanished drop out of their room — after a grace
-  // period. A flaky connection loses presence for a minute or two; dropping
-  // right away closed the host's room for everyone mid-game, and the only way
-  // back was relaunching the game. A member whose network helper still holds
-  // its relay socket is plainly alive.
+  // Drop vanished members after a grace period: flaky links must not close the host's room. A live relay socket counts as alive.
   const ROOM_GRACE_MS = 3 * 60 * 1000;
   setInterval(() => {
     const now = Date.now();
@@ -259,13 +243,8 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
   }, 15 * 1000).unref();
 
   // ── Packet relay over WebSocket (wss://…/api/rooms/relay?room=<id>) ──────────
-  // The last resort of the virtual LAN, on the port nothing blocks (443): when
-  // two members have no WebRTC channel (direct and TURN both failed — some ISPs
-  // and antiviruses drop the TURN port 3478), their helpers send the raw packets
-  // here. Frame: 1 byte slot + IPv4 packet; the client puts the destination
-  // slot there, the server swaps in the sender's slot (the receiver checks the
-  // packet's source IP against it). An empty payload is a keepalive "I'm here".
-  // Only between members of one lobby, rate- and size-limited.
+  // Last-resort LAN relay on 443 when WebRTC and TURN fail. Frame: 1 byte slot + IPv4 packet;
+  // client sets destination slot, server swaps in the sender's. Empty payload = keepalive. Members of one lobby, rate/size-limited.
   const RELAY_MAX_PKT = 1500;
   const RELAY_MAX_PPS = 2000; // per connection; a game at 128 tick to 6 players is ~800
   const relays = new Map(); // email -> ws
@@ -311,6 +290,6 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     });
   }
 
-  // Rooms live in memory only: a restart closes them (deploy.mjs warns first).
+  // Rooms in memory: restart closes them (deploy.mjs warns).
   return { count: () => rooms.size, attachRelay };
 };

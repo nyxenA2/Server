@@ -1,10 +1,4 @@
-// Beta testers and player error reports, from the console (needs ADMIN_SECRET in Server/.env):
-//   node scripts/beta.mjs list                  beta testers
-//   node scripts/beta.mjs add <nickname>        give the beta channel
-//   node scripts/beta.mjs remove <nickname>
-//   node scripts/beta.mjs reports [limit]       latest error reports
-//   node scripts/beta.mjs report <id>           one report in full (diagnostics + logs)
-//   node scripts/beta.mjs delete-report <id>
+// Beta testers and error reports (needs ADMIN_SECRET): node scripts/beta.mjs list | add <nick> | remove <nick> | reports [limit] | report <id> | delete-report <id>
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
