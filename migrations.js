@@ -129,6 +129,11 @@ module.exports = [
     up: (db) => store.createTables(db),
   },
   {
+    // games.lobby: a lobby can be made for the game (see gamesStore.js).
+    name: 'games.lobby',
+    up: (db) => store.createTables(db),
+  },
+  {
     // Direct payments (routes/pay.js): Telegram Stars, Crypto Pay, Skinsback,
     // own wallets (lib/wallet.js). status: pending -> paid | failed. paid_rub
     // is what the provider reported. Wallet orders: network, the address and

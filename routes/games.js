@@ -49,7 +49,7 @@ router.get('/api/mods', (_req, res) => {
 
 router.get('/api/games-showcase', (_req, res) => {
   const games = [...catalog.standardGames, ...catalog.uniqueGames, ...catalog.exclusiveGames]
-    .map(g => ({ id: g.id, name: g.name, category: g.category, online: !!g.online, ...(g.network && { network: g.network }) }));
+    .map(g => ({ id: g.id, name: g.name, category: g.category, online: !!g.online, lobby: !!(g.lobby || g.online), ...(g.network && { network: g.network }) }));
   res.json(games);
 });
 

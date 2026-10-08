@@ -155,7 +155,7 @@ try {
   section('catalog and rentals');
   const games = (await call('GET', '/api/games')).body;
   assert.ok(Array.isArray(games) && games.length > 10 && games[0].id && games[0].depots); ok('/api/games');
-  assert.ok((await call('GET', '/api/games-showcase')).body.every((g) => /^category,id,name,(network,)?online$/.test(Object.keys(g).sort().join()))); ok('showcase has no depots, says which games are online');
+  assert.ok((await call('GET', '/api/games-showcase')).body.every((g) => /^category,id,lobby,name,(network,)?online$/.test(Object.keys(g).sort().join()))); ok('showcase has no depots, says which games are online');
   assert.ok(Array.isArray((await call('GET', '/api/mods')).body.mods)); ok('/api/mods');
   const slim = (await call('GET', '/api/games?slim=1')).body;
   assert.equal(slim.length, games.length); assert.ok(slim.every((g) => !('depots' in g))); ok('/api/games?slim=1 leaves depots out');
