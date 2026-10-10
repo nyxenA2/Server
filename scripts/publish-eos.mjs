@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openVps } from './lib/vps.mjs';
+import { openVps, HOST } from './lib/vps.mjs';
 
 const FILE = 'EOSSDK-Win64-Shipping.dll';
 const REMOTE_DIR = '/root/nova-server/storage/novaeos';
@@ -52,7 +52,7 @@ try {
   vps = openVps();
   // nginx (www-data) needs world-readable files.
   vps.ssh(`mkdir -p ${REMOTE_DIR} && chmod 755 ${REMOTE_DIR}`);
-  vps.scp([path.join(tmp, zip), `root@<VPS_IP>:${REMOTE_DIR}/`]);
+  vps.scp([path.join(tmp, zip), `${HOST}:${REMOTE_DIR}/`]);
   const sums = vps.ssh(`chmod 644 ${REMOTE_DIR}/*.zip && cd ${REMOTE_DIR} && sha256sum ${zip}`);
   const want = sha256(readFileSync(path.join(tmp, zip)));
   if (!sums.includes(`${want}  ${zip}`)) throw new Error(`${zip}: remote hash differs after upload`);

@@ -122,8 +122,26 @@ async function loadShopLots() {
     }));
 }
 
-router.get('/api/shop', async (_req, res) => {
-  const reply = (lots) => res.json({ lots, rentals: RENTAL_PRICES, prices: PRICES });
+// Lot links go through /api/go/:id so the GGsel product ids are not listed in the public JSON.
+router.get('/api/go/:id', async (req, res) => {
+  try {
+    if (!shopCache) {
+      shopRefresh ??= loadShopLots().finally(() => { shopRefresh = null; });
+      shopCache = { at: Date.now(), lots: await shopRefresh };
+    }
+  } catch { /* fall through to 404 */ }
+  const lot = shopCache?.lots.find(l => String(l.id) === req.params.id);
+  if (!lot) return res.status(404).json({ error: 'Not found' });
+  res.redirect(302, lot.url);
+});
+
+router.get('/api/shop', async (req, res) => {
+  const base = `${req.protocol}://${req.get('host')}`;
+  const reply = (lots) => res.json({
+    lots: lots.map(l => ({ ...l, url: `${base}/api/go/${l.id}` })),
+    rentals: RENTAL_PRICES,
+    prices: PRICES,
+  });
   if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return reply(shopCache.lots);
   try {
     shopRefresh ??= loadShopLots().finally(() => { shopRefresh = null; });

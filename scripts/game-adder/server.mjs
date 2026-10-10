@@ -13,9 +13,9 @@ import {
   STORAGE_LUA_DIR, STORAGE_MANIFEST_DIR, STORAGE_ONLINE_DIR, STORAGE_EXCLUSIVE_DIR,
 } from '../lib/gameZip.mjs';
 import { hasSavedPassphrase, savePassphrase, loadPassphrase } from './lib/vpsSecret.mjs';
+import { HOST as VPS_HOST } from '../lib/vps.mjs';
 
 const PORT = 5757;
-const VPS_HOST = 'root@<VPS_IP>';
 const VPS_DIR = '/root/nova-server';
 const ENV_PATH = join(import.meta.dirname, '..', '..', '.env');
 

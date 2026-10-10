@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openVps } from './lib/vps.mjs';
+import { openVps, HOST } from './lib/vps.mjs';
 
 const GBE_URL = 'https://github.com/Detanup01/gbe_fork/releases/download/release-2026_09_27/emu-win-release-vs22.7z';
 const GBE_SHA256 = '300186c34f49a9ea75b33ce2af299267cc1dad0225cf45e81a229578d4e11c85';
@@ -60,7 +60,7 @@ try {
   vps = openVps();
   // nginx (www-data) needs world-readable files.
   vps.ssh(`mkdir -p ${REMOTE_DIR} && chmod 755 ${REMOTE_DIR}`);
-  vps.scp([...zips.map((z) => path.join(tmp, z)), `root@<VPS_IP>:${REMOTE_DIR}/`]);
+  vps.scp([...zips.map((z) => path.join(tmp, z)), `${HOST}:${REMOTE_DIR}/`]);
   const sums = vps.ssh(`chmod 644 ${REMOTE_DIR}/*.zip && cd ${REMOTE_DIR} && sha256sum ${zips.join(' ')}`);
   for (const z of zips) {
     const want = sha256(readFileSync(path.join(tmp, z)));

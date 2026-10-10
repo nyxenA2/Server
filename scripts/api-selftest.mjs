@@ -390,7 +390,7 @@ try {
   assert.equal((await call('GET', '/api/art/999/poster')).status, 404); assert.equal((await call('GET', `/api/art/${games[0].id}/banner`)).status, 404); ok('art: catalog ids and known kinds only');
   assert.equal((await call('GET', '/plugins/list')).status, 404); ok('plugin routes are gone');
   const health = (await call('GET', '/api/health')).body;
-  assert.equal(health.ok, true); assert.equal(typeof health.rooms, 'number'); assert.equal(typeof health.online, 'number'); ok('health: database, lobbies, online');
+  assert.equal(health.ok, true); assert.equal(typeof health.online, 'number'); assert.equal(health.rooms, undefined); assert.equal(health.commit, undefined); ok('health: public reply is ok + online only');
 
   // ───────────────────────────────────────────────────────────────── gated files
   section('gated files');

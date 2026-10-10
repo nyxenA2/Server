@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { loadPassphrase } from '../game-adder/lib/vpsSecret.mjs';
 
-export const HOST = 'root@<VPS_IP>';
+export const HOST = process.env.NOVA_VPS_HOST;
+if (!HOST) throw new Error('Set NOVA_VPS_HOST=user@host (the VPS address is intentionally not kept in the repo).');
 
 export function openVps() {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'nova-vps-'));

@@ -79,10 +79,14 @@ const rooms = require('./rooms')(app, {
 // Health: db, build version, open lobbies (memory-only).
 let deployInfo = {};
 try { deployInfo = JSON.parse(require('fs').readFileSync(path.join(__dirname, 'deploy-version.json'), 'utf8')); } catch { /* not deployed by deploy.mjs */ }
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', (req, res) => {
   try {
     db.ping();
-    res.json({ ok: true, ...deployInfo, rooms: rooms.count(), online: friends.onlineCount() });
+    // nginx always sets X-Real-IP; only a direct loopback call (deploy.mjs, pm2) gets build and lobby details.
+    const local = !req.headers['x-real-ip'] && !req.headers['x-forwarded-for'];
+    res.json(local
+      ? { ok: true, ...deployInfo, rooms: rooms.count(), online: friends.onlineCount() }
+      : { ok: true, online: friends.onlineCount() });
   } catch (e) {
     console.error('[HEALTH]', e.message);
     res.status(503).json({ ok: false });
