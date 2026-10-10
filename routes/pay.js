@@ -1,14 +1,15 @@
 'use strict';
-// Direct payments: stars (Telegram), crypto (@CryptoBot), skins (Skinsback), wallet (lib/wallet.js).
+// Direct payments: stars (Telegram), crypto (@CryptoBot), skins (AssetPay, lib/assetpay.js), wallet (lib/wallet.js).
 // A paid webhook redeems the synthetic key PAY:<order id> via shop.js redeemKey.
 // .env keys: TELEGRAM_BOT_TOKEN, RUB_PER_STAR, STARS_MARKUP, CRYPTO_PAY_TOKEN,
-// CRYPTO_PAY_TESTNET, SKINSBACK_SHOP_ID, SKINSBACK_SECRET, PUBLIC_API_URL.
+// CRYPTO_PAY_TESTNET, ASSETPAY_API_KEY, ASSETPAY_API_SECRET, ASSETPAY_STAGING, ASSETPAY_INSTANT, PUBLIC_API_URL.
 const express = require('express');
 const crypto = require('crypto');
 const db = require('../db');
 const { TIER_RANK, TIER_PRICES, SAPPHIRE_PACKS, PUBLIC_API } = require('../lib/config');
 const { requireAuth, isAdmin, safeEqual } = require('../lib/auth');
 const wallet = require('../lib/wallet');
+const assetpay = require('../lib/assetpay');
 const { authLimiter } = require('../lib/limiters');
 const { redeemKey } = require('./shop');
 
@@ -36,7 +37,7 @@ function methods() {
   return {
     stars: !!env('TELEGRAM_BOT_TOKEN'),
     crypto: !!env('CRYPTO_PAY_TOKEN'),
-    skins: !!(env('SKINSBACK_SHOP_ID') && env('SKINSBACK_SECRET')),
+    skins: assetpay.enabled(),
     wallet: wallet.networks(),
   };
 }
@@ -94,13 +95,23 @@ function fulfil(order, paidRub) {
 
 // ── providers ────────────────────────────────────────────────────────────────
 async function post(url, headers, body) {
-  const r = await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) });
-  return r.json();
+  // One retry on a failed connection only (TypeError: the request never went out); a timeout or HTTP error may have been processed.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) });
+      return await r.json();
+    } catch (e) {
+      if (attempt || e.name === 'TimeoutError' || !(e instanceof TypeError)) throw e;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
 }
 const postJson = (url, body, headers = {}) => post(url, { 'Content-Type': 'application/json', ...headers }, JSON.stringify(body));
 
 async function telegram(method, body) {
-  const j = await postJson(`https://api.telegram.org/bot${env('TELEGRAM_BOT_TOKEN')}/${method}`, body);
+  // TELEGRAM_API_BASE: the Cloudflare relay's /tg for hosts where api.telegram.org is blocked.
+  const base = (env('TELEGRAM_API_BASE') || 'https://api.telegram.org').replace(/\/$/, '');
+  const j = await postJson(`${base}/bot${env('TELEGRAM_BOT_TOKEN')}/${method}`, body);
   if (!j.ok) throw new Error(`Telegram ${method}: ${j.description}`);
   return j.result;
 }
@@ -114,31 +125,13 @@ async function cryptoPay(method, body) {
   return j.result;
 }
 
-// Sorted "key:value;" scalars except sign, HMAC-SHA1.
-function skinsbackSign(params) {
-  const s = Object.keys(params)
-    .sort()
-    .filter((k) => k !== 'sign' && (params[k] === null || typeof params[k] !== 'object'))
-    .map((k) => `${k}:${params[k]};`)
-    .join('');
-  return crypto.createHmac('sha1', env('SKINSBACK_SECRET')).update(s).digest('hex');
-}
-
-async function skinsback(params) {
-  const body = { ...params, shopid: env('SKINSBACK_SHOP_ID') };
-  body.sign = skinsbackSign(body);
-  const j = await post('https://skinsback.com/api.php', { 'Content-Type': 'application/x-www-form-urlencoded' }, new URLSearchParams(body));
-  if (j.status !== 'success') throw new Error(`Skinsback: ${j.error_message || j.error_code || 'error'}`);
-  return j;
-}
-
 // ── routes ───────────────────────────────────────────────────────────────────
 router.get('/api/pay/methods', (_req, res) => {
   res.json({ methods: methods(), rub_per_star: RUB_PER_STAR(), stars_markup: STARS_MARKUP() });
 });
 
 router.post('/api/pay/create', authLimiter, async (req, res) => {
-  const user = requireAuth(req, res);
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   if (user.email_verified !== 1) return res.status(403).json({ error: 'Email not verified' });
   const { item: itemId, method } = req.body;
@@ -153,6 +146,10 @@ router.post('/api/pay/create', authLimiter, async (req, res) => {
     if (active && (TIER_RANK[item.reward.tier] ?? 0) < (TIER_RANK[user.tier] ?? 0))
       return res.status(400).json({ error: `Already on a higher tier (${user.tier}) until it expires` });
   }
+
+  const { trade_url: tradeUrl, item_ids: itemIds } = req.body;
+  if (method === 'skins' && (!assetpay.TRADE_URL.test(String(tradeUrl)) || !Array.isArray(itemIds) || !itemIds.length || itemIds.length > 100 || itemIds.some((i) => typeof i !== 'string')))
+    return res.status(400).json({ error: 'Trade URL and items are required' });
 
   const order = { id: crypto.randomBytes(12).toString('hex'), email: user.email, item: itemId, method, rub: item.rub, created_at: Date.now() };
   if (method === 'wallet') return createWalletOrder(res, order, network);
@@ -180,20 +177,17 @@ router.post('/api/pay/create', authLimiter, async (req, res) => {
       stmt.setRef.run(String(inv.invoice_id), order.id);
       url = inv.bot_invoice_url;
     } else {
-      const r = await skinsback({
-        method: 'create',
-        order_id: order.id,
-        currency: 'rub',
-        min_amount: item.rub,
-        result_url: `${PUBLIC_API}/api/pay/skins/webhook`,
-      });
-      stmt.setRef.run(String(r.transaction_id), order.id);
-      url = r.url;
+      const trade = await assetpay.deposit(user.email, tradeUrl, itemIds, order.id);
+      stmt.setRef.run(String(trade.id), order.id);
+      const { usdt } = await wallet.rates();
+      return res.json({ order_id: order.id, skins: { total_usd: trade.totalPrice, total_rub: Math.floor(trade.totalPrice * usdt), instant: !!trade.isInstant, pre_usd: trade.preCredit ?? null } });
     }
     res.json({ order_id: order.id, url });
   } catch (e) {
     console.error('[PAY] create', method, e.message);
     stmt.finish.run({ id: order.id, status: 'failed', paid_rub: null, error: e.message, paid_at: null });
+    if (method === 'skins' && ['ITEM_UNAVAILABLE', 'EXTERNAL_ID_EXISTS', 'TOO_MANY_ACTIVE_TRADES', 'RATE_LIMITED', 'INSTANT_DEPOSITS_DISABLED'].includes(e.code))
+      return res.status(e.code === 'ITEM_UNAVAILABLE' ? 400 : 429).json({ error: e.code });
     res.status(502).json({ error: 'Payment provider unavailable, try again later' });
   }
 });
@@ -273,9 +267,9 @@ router.get('/api/admin/wallet-index', (req, res) => {
   res.json({ last_index: stmt.lastIndex.get().n });
 });
 
-// Launcher polls this.
+// Launcher and website poll this.
 router.post('/api/pay/order', (req, res) => {
-  const user = requireAuth(req, res);
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   const o = stmt.get.get(String(req.body.id || ''));
   if (!o || o.email !== user.email) return res.status(404).json({ error: 'Order not found' });
@@ -322,20 +316,57 @@ router.post('/api/pay/crypto/webhook', (req, res) => {
   res.json({ ok: true });
 });
 
-// 'in_hold' waits for 'hold_approved'.
-router.post('/api/pay/skins/webhook', express.urlencoded({ extended: true }), (req, res) => {
-  const b = req.body;
-  if (!env('SKINSBACK_SECRET') || !safeEqual(b.sign, skinsbackSign(b))) return res.status(403).end();
-  const o = stmt.get.get(String(b.order_id || ''));
-  if (o && o.method === 'skins') {
-    if (b.status === 'success' || b.status === 'hold_approved') {
-      const rub = Number(b.amount_in_currencies?.rub ?? (String(b.amount_currency).toLowerCase() === 'rub' ? b.amount : NaN));
-      if (Number.isFinite(rub) && rub > 0) fulfil(o, rub);
-    } else if (b.status === 'fail' || b.status === 'hold_returned') {
-      stmt.finish.run({ id: o.id, status: 'failed', paid_rub: null, error: `skinsback: ${b.status} ${b.reason || ''}`.trim(), paid_at: null });
-    }
+// Tradable CS2 items with AssetPay's offer prices, shown in RUB.
+router.post('/api/pay/skins/inventory', authLimiter, async (req, res) => {
+  const user = requireAuth(req, res, { allowWeb: true });
+  if (!user) return;
+  if (!assetpay.enabled()) return res.status(400).json({ error: 'Payment method unavailable' });
+  const tradeUrl = String(req.body.trade_url || '');
+  if (!assetpay.TRADE_URL.test(tradeUrl)) return res.status(400).json({ error: 'Bad trade URL' });
+  try {
+    const [inv, { usdt }] = await Promise.all([assetpay.inventory(user.email, tradeUrl, req.body.refresh === true), wallet.rates()]);
+    res.json({
+      rate: usdt, instant_usd: inv.collateral,
+      items: inv.items.map((i) => ({ ...i, rub: Math.floor(i.price * usdt) })),
+    });
+  } catch (e) {
+    console.error('[PAY] skins inventory', e.message);
+    res.status(502).json({ error: 'Payment provider unavailable, try again later' });
   }
-  res.json({ status: 'success' });
+});
+
+// Signed callbacks: credit on 'completed' (7-day CS2 hold), or preCredit on 'hold' when instant credit is on.
+router.post('/api/pay/skins/webhook', async (req, res) => {
+  if (!assetpay.verify(req.get('x-assetpay-signature'), req.rawBody)) return res.status(401).end();
+  const t = req.body?.trade;
+  if (!t || t.type !== 'deposit') return res.json({ ok: true });
+  const o = stmt.get.get(String(t.externalId || '')) || (t.id ? sql.prepare("SELECT * FROM orders WHERE method = 'skins' AND provider_ref = ?").get(String(t.id)) : null);
+  if (!o || o.method !== 'skins') {
+    console.error('[PAY] skins callback for unknown order', t.id, t.externalId, t.status);
+    return res.json({ ok: true });
+  }
+  try {
+    const { usdt } = await wallet.rates();
+    if (t.status === 'hold' && t.isInstant && t.preCredit > 0) {
+      fulfil(o, t.preCredit * usdt);
+    } else if (t.status === 'completed') {
+      if (o.status === 'pending') fulfil(o, t.totalPrice * usdt);
+      else if (o.status === 'paid' && t.pendingCredit > 0) {
+        const extra = Math.floor(t.pendingCredit * usdt);
+        const code = `PAY:${o.id}:POST`;
+        if (extra > 0 && !db.getKey(code)) redeemKey(o.email, { code, reward_type: null, used: false, used_by: [], source: 'skins', type: 'sapphires', cycles: extra, rub: extra, tier: null });
+      }
+    } else if (['failed', 'canceled', 'declined'].includes(t.status)) {
+      stmt.finish.run({ id: o.id, status: 'failed', paid_rub: null, error: `assetpay: ${t.status}`, paid_at: null });
+    } else if (t.status === 'reverted') {
+      console.error(`[PAY] REVERTED skins order ${o.id} (${o.email}, ${o.status}): take the reward back by hand`);
+      sql.prepare("UPDATE orders SET error = ? WHERE id = ?").run(`assetpay: reverted by ${t.revertedBy || '?'}`, o.id);
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('[PAY] skins callback', e.message);
+    res.status(500).end(); // AssetPay retries for ~14 h
+  }
 });
 
 function startPayments() {
@@ -357,4 +388,4 @@ function registerTelegramWebhook() {
 
 module.exports = router;
 module.exports.startPayments = startPayments;
-module.exports._test = { itemOf, starsFor, skinsbackSign, watchWallets };
+module.exports._test = { itemOf, starsFor, watchWallets };

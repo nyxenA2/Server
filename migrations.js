@@ -110,11 +110,6 @@ module.exports = [
     up: (db) => store.createTables(db),
   },
   {
-    // games.lobby: lobby allowed for the game.
-    name: 'games.lobby',
-    up: (db) => store.createTables(db),
-  },
-  {
     // Direct payments (pay.js); status pending -> paid | failed; wallet fields.
     name: 'orders',
     up: (db) => db.exec(`
@@ -138,6 +133,11 @@ module.exports = [
       CREATE INDEX idx_orders_email ON orders (email);
       CREATE UNIQUE INDEX idx_orders_ref ON orders (method, provider_ref);
     `),
+  },
+  {
+    // games.lobby: lobby allowed for the game.
+    name: 'games.lobby',
+    up: (db) => store.createTables(db),
   },
   {
     // users.referred_by: referral lookups by code.

@@ -6,7 +6,7 @@ const dir = require('fs').mkdtempSync(path.join(require('os').tmpdir(), 'pay-'))
 Object.assign(process.env, {
   GRIM_DB_PATH: path.join(dir, 't.db'), JWT_SECRET: 'x'.repeat(40), PORT: '3998', HOST: '127.0.0.1', RELAY_PORT: '0',
   TELEGRAM_BOT_TOKEN: '123:abc', RUB_PER_STAR: '1.66', STARS_MARKUP: '1.2', CRYPTO_PAY_TOKEN: 'cp-token',
-  SKINSBACK_SHOP_ID: 'shop1', SKINSBACK_SECRET: 'sb-secret', PUBLIC_API_URL: 'https://api.example',
+  ASSETPAY_API_KEY: 'ap_key', ASSETPAY_API_SECRET: 'ap-secret', PUBLIC_API_URL: 'https://api.example',
   TON_PUBLIC_KEY: '38c401219eefe36e0573d583b9833ba1e9a0d858594610aad89ebbb01522830a',
   TRON_ADDRESSES: 'TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G', WALLET_POLL_GAP_MS: '1',
 });
@@ -29,10 +29,15 @@ global.fetch = async (url, init) => {
     calls.push({ method: 'createInvoice', body: JSON.parse(init.body) });
     return j({ ok: true, result: { invoice_id: ++invoiceId, bot_invoice_url: 'https://t.me/CryptoBot?start=IV77' } });
   }
-  if (u.startsWith('https://skinsback.com/')) {
-    const body = Object.fromEntries(new URLSearchParams(init.body));
-    calls.push({ method: 'skinsback', body });
-    return j({ status: 'success', url: 'https://skinsback.com/_/pay/x/', transaction_id: 13 });
+  if (u.startsWith('https://api.assetpay.gg/')) {
+    const ok = (data) => j({ requestId: 'r', success: true, data });
+    if (u.endsWith('/auth/authenticate-client')) { assert.equal(init.headers['api-key'], 'ap_key'); calls.push({ method: 'ap-auth', body: JSON.parse(init.body) }); return ok({ token: 'client-jwt' }); }
+    assert.equal(init.headers.Authorization, 'client-jwt');
+    if (u.includes('/client/inventory')) return ok({ inventory: [
+      { id: 'a1', name: 'AK', tradable: true, offer: { price: 1.4, accepted: true } },
+      { id: 'a2', name: 'AWP', tradable: true, offer: { price: 1.4, accepted: true } },
+      { id: 'a3', name: 'Locked', tradable: false, offer: { price: 9, accepted: true } }], collateral: 0 });
+    if (u.endsWith('/client/trading/deposit')) { const body = JSON.parse(init.body); calls.push({ method: 'ap-deposit', body }); return ok({ id: 'T1', status: 'initiated', totalPrice: 2.8, isInstant: false }); }
   }
   if (u.startsWith('https://api.coingecko.com/')) return j({ 'the-open-network': { rub: 125 }, tether: { rub: 85 } });
   if (u.includes('/getAddressBalance')) return j({ ok: true, result: String(tonBalance[new URL(u).searchParams.get('address')] ?? 0) });
@@ -112,16 +117,31 @@ setTimeout(async () => {
     await sendHook(sig);
     assert.equal(user().sapphires, 250, 'replayed crypto webhook must not pay twice');
 
-    // Skinsback: signed create; underpay becomes sapphires.
-    r = await post('/api/pay/create', { item: 'tier:PRO:30', method: 'skins' });
+    // AssetPay: server-side prices, signed callback; underpay becomes sapphires.
+    const tu = 'https://steamcommunity.com/tradeoffer/new/?partner=123456&token=AbCd1234';
+    r = await post('/api/pay/create', { item: 'tier:PRO:30', method: 'skins', trade_url: 'nope', item_ids: ['a1'] }); assert.equal(r[0], 400);
+    r = await post('/api/pay/create', { item: 'tier:PRO:30', method: 'skins', trade_url: tu, item_ids: ['a3'] }); assert.equal(r[0], 400, 'non-tradable item');
+    r = await post('/api/pay/skins/inventory', { trade_url: tu });
+    assert.equal(r[0], 200); assert.equal(r[1].items.length, 2); assert.equal(r[1].items[0].rub, 118);
+    assert.equal(calls.filter((c) => c.method === 'ap-auth').pop().body.clientSteamId, '76561197960389184');
+    r = await post('/api/pay/create', { item: 'tier:PRO:30', method: 'skins', trade_url: tu, item_ids: ['a1', 'a2'] });
+    assert.equal(r[0], 200); assert.equal(r[1].skins.total_rub, 237);
     const skinsOrder = r[1].order_id;
-    const sb = calls.filter((c) => c.method === 'skinsback').pop().body;
-    assert.equal(sb.min_amount, '299'); assert.equal(sb.sign, _test.skinsbackSign(sb));
-    const form = { status: 'success', order_id: skinsOrder, transaction_id: '13', amount: '120.5', amount_currency: 'rub' };
-    const sendForm = (f) => realFetch(B + '/api/pay/skins/webhook', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(f) }).then((x) => x.status);
-    assert.equal(await sendForm({ ...form, sign: 'bad' }), 403);
-    assert.equal(await sendForm({ ...form, sign: _test.skinsbackSign(form) }), 200);
-    assert.equal(user().sapphires, 370);
+    const dep = calls.filter((c) => c.method === 'ap-deposit').pop().body;
+    assert.deepEqual(dep.items, [{ itemId: 'a1', price: 1.4 }, { itemId: 'a2', price: 1.4 }]); assert.equal(dep.externalId, skinsOrder);
+    const sendAp = (trade, sigOverride) => {
+      const raw = JSON.stringify({ trade }); const t = Math.floor(Date.now() / 1000);
+      const s = crypto.createHmac('sha256', 'ap-secret').update(`d1.${t}.${raw}`).digest('hex');
+      return realFetch(B + '/api/pay/skins/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AssetPay-Signature': sigOverride || `t=${t},id=d1,s=${s}` }, body: raw }).then((x) => x.status);
+    };
+    const trade = { id: 'T1', type: 'deposit', externalId: skinsOrder, totalPrice: 2.8 };
+    assert.equal(await sendAp({ ...trade, status: 'completed' }, 't=1,id=d1,s=00'), 401);
+    assert.equal(await sendAp({ ...trade, status: 'hold' }), 200);
+    assert.equal(user().sapphires, 250, 'hold without instant credit pays nothing');
+    assert.equal(await sendAp({ ...trade, status: 'completed' }), 200);
+    assert.equal(user().sapphires, 487);
+    assert.equal(await sendAp({ ...trade, status: 'completed' }), 200);
+    assert.equal(user().sapphires, 487, 'replayed callback must not pay twice');
     assert.equal(user().tier, 'VIP');
 
     // Wallet: fresh TON address per order.

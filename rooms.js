@@ -67,10 +67,13 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
   const signalLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 1200, message: { error: 'Слишком много сигналов, попробуй позже' } });
 
   app.get('/api/rooms', (req, res) => {
-    const user = requireAuth(req, res);
+    const user = requireAuth(req, res, { allowWeb: true });
     if (!user) return;
     const appId = req.query.appId ? String(req.query.appId) : null;
-    res.json({ rooms: [...rooms.values()].filter((r) => !appId || r.appId === appId).map(view) });
+    // The website only looks: no in-game room codes or slots for web tokens.
+    const web = req._jwt.scope === 'web';
+    const out = (r) => (web ? { ...view(r), code: '', slots: {}, net: {} } : view(r));
+    res.json({ rooms: [...rooms.values()].filter((r) => !appId || r.appId === appId).map(out) });
   });
 
   // Caller's own room, or null.

@@ -19,7 +19,8 @@ function allGames(data) {
 }
 
 async function dryRun() {
-  const games = allGames(loadGamesData());
+  // Adult stays adult: the rules only ever move games into it, so nothing there is re-checked.
+  const games = allGames(loadGamesData()).filter((g) => g.category !== 'adult');
   const plan = [];
   for (const [i, g] of games.entries()) {
     const info = await fetchSteamInfo(g.id).catch((e) => ({ category: null, reason: `ошибка: ${e.message}` }));

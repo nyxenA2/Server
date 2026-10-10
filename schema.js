@@ -68,6 +68,12 @@ function applyLegacySchema(db) {
       nonce      TEXT PRIMARY KEY,
       expires_at INTEGER NOT NULL
     );
+    -- Steam genre ids (kept to the launcher's filter set), JSON array.
+    CREATE TABLE IF NOT EXISTS steam_genre_cache (
+      game_id    TEXT PRIMARY KEY,
+      genres     TEXT NOT NULL,
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS steam_desc_cache (
       game_id     TEXT PRIMARY KEY,
       description TEXT,

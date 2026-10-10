@@ -75,13 +75,26 @@ export function extractAndParseZip(zipPath) {
 const ADULT_DESCRIPTORS = [3, 4];
 // Anti-tamper that makes a game exclusive (PCGamingWiki notes, drm_notice), case-insensitive.
 const EXCLUSIVE_PROTECTION = ['Denuvo', 'VMProtect', 'Arxan', 'Themida'];
+// Steam sells many explicit games censored (descriptors 1/5 or none), so user tags add a second signal; counts are votes, compared with the game's top tag.
+const HENTAI_TAG_SHARE = 0.1;
+const SEXUAL_TAG_SHARE = 0.25;
+const TAG_MIN_VOTES = 10;
 // Always-exclusive developers/publishers; substring, case-insensitive.
 const ALWAYS_EXCLUSIVE_STUDIOS = ['Rockstar'];
 // Full USD price (cents) at or below which a game is standard.
 const STANDARD_MAX_CENTS = 1499;
 
+// Hentai tag, or "Some Nudity" (descriptor 1) backed by a strong Sexual Content tag. Nudity alone is not enough (Witcher-style games). Returns the reason or null.
+function adultByTags(tags, descriptors) {
+  const top = Math.max(0, ...Object.values(tags));
+  const share = (name) => (tags[name] >= TAG_MIN_VOTES ? tags[name] / top : 0);
+  if (share('Hentai') >= HENTAI_TAG_SHARE) return `теги Steam: Hentai ${tags.Hentai}`;
+  if (descriptors.includes(1) && share('Sexual Content') >= SEXUAL_TAG_SHARE) return `descriptor 1 + тег Sexual Content ${tags['Sexual Content']}`;
+  return null;
+}
+
 // Pick a section from appdetails data + protection names. First match: exclusive studio > adult > exclusive (protection only) > standard (free or <= $14.99) > unique. Returns { category, reason }; category null when Steam gave nothing.
-export function classifyGame(data, protection = []) {
+export function classifyGame(data, protection = [], tags = {}) {
   if (!data) return { category: null, reason: 'нет данных Steam' };
   const studio = [...(data.developers ?? []), ...(data.publishers ?? [])].find((name) =>
     ALWAYS_EXCLUSIVE_STUDIOS.some((st) => name.toLowerCase().includes(st.toLowerCase()))
@@ -90,6 +103,8 @@ export function classifyGame(data, protection = []) {
   const descriptors = data.content_descriptors?.ids ?? [];
   if (descriptors.some((id) => ADULT_DESCRIPTORS.includes(id)))
     return { category: 'adult', reason: `контент 18+ (descriptors ${descriptors.join(',')})` };
+  const tagReason = adultByTags(tags, descriptors);
+  if (tagReason) return { category: 'adult', reason: tagReason };
   const drm = data.drm_notice ?? '';
   const found = [...new Set([...protection, ...EXCLUSIVE_PROTECTION.filter((p) => drm.toLowerCase().includes(p.toLowerCase()))])];
   if (found.length) return { category: 'exclusive', reason: `защита: ${found.join(', ')}` };
@@ -100,6 +115,17 @@ export function classifyGame(data, protection = []) {
   return cents <= STANDARD_MAX_CENTS
     ? { category: 'standard', reason: `цена ${price}` }
     : { category: 'unique', reason: `цена ${price}, защиты нет` };
+}
+
+// SteamSpy user tags { name: votes }; {} when unavailable (the rule then falls back to descriptors).
+export async function fetchTags(appId) {
+  try {
+    const r = await fetch(`https://steamspy.com/api.php?request=appdetails&appid=${appId}`, { signal: AbortSignal.timeout(10000) });
+    const tags = (await r.json())?.tags;
+    return tags && typeof tags === 'object' && !Array.isArray(tags) ? tags : {};
+  } catch {
+    return {};
+  }
 }
 
 // Anti-tamper per PCGamingWiki (drm_notice is often missing); skips lines saying DRM was removed. [] without a wiki page.
@@ -125,12 +151,13 @@ export async function fetchProtection(appId) {
 
 // Steam appdetails + PCGamingWiki -> { name, category, reason } (cc=us, USD).
 export async function fetchSteamInfo(appId) {
-  const [json, protection] = await Promise.all([
+  const [json, protection, tags] = await Promise.all([
     fetch(`https://store.steampowered.com/api/appdetails?appids=${appId}&cc=us`).then((r) => r.json()).catch(() => null),
     fetchProtection(appId),
+    fetchTags(appId),
   ]);
   const data = json?.[appId]?.success ? json[appId].data : null;
-  return { name: data?.name ?? null, ...classifyGame(data, protection) };
+  return { name: data?.name ?? null, ...classifyGame(data, protection, tags) };
 }
 
 // Catalog lives in the server's SQLite (WAL, safe while the server runs); dev machine fills it from games.js / catalog.snapshot.json.

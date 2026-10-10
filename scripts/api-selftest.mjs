@@ -88,7 +88,18 @@ try {
   assert.equal((await reg('apitest-a@selftest.local', 'pass12345', 'hw-a2')).status, 400); ok('duplicate e-mail rejected');
   assert.equal((await call('POST', '/api/login', { body: { email: 'apitest-a@selftest.local', password: 'wrong-password', hwid: 'hw-a' } })).status, 400); ok('wrong password rejected');
   assert.ok((await call('POST', '/api/login', { body: { email: 'APITEST-A@selftest.local', password: 'pass12345', hwid: 'hw-a' } })).body.token); ok('login (e-mail is case-insensitive)');
-  assert.ok((await call('POST', '/api/web-login', { body: { email: 'apitest-a@selftest.local', password: 'pass12345' } })).body.token); ok('web login');
+  {
+    const W = (await call('POST', '/api/web-login', { body: { email: 'apitest-a@selftest.local', password: 'pass12345' } })).body.token;
+    assert.ok(W); ok('web login');
+    // The website may look at friends, rooms and the 18+ list, but not act.
+    const fr = await call('GET', '/api/friends', { token: W });
+    assert.equal(fr.status, 200); assert.equal(fr.body.coop, null); ok('web token reads friends, no co-op');
+    const rm = await call('GET', '/api/rooms', { token: W });
+    assert.equal(rm.status, 200); assert.ok(Array.isArray(rm.body.rooms)); ok('web token reads rooms');
+    assert.equal((await call('GET', '/api/adult-games', { token: W })).status, 200); ok('web token reads the 18+ list');
+    assert.equal((await call('POST', '/api/rooms', { token: W, body: {} })).status, 403); ok('web token cannot create a room');
+    assert.equal((await call('POST', '/api/friends/request', { token: W, body: { nickname: 'x' } })).status, 403); ok('web token cannot send friend requests');
+  }
   {
     const from = (ip) => ({ headers: { 'x-forwarded-for': ip }, body: { email: 'apitest-a@selftest.local', password: 'wrong-password' } });
     for (let i = 0; i < 8; i++) await call('POST', '/api/web-login', from('203.0.113.9'));
@@ -122,6 +133,34 @@ try {
   assert.equal((await call('GET', '/api/user-status', { token: Bt })).body.sapphires, 25); ok('new account got 25 sapphires');
   const hist = (await call('GET', '/api/referral-history', { token: A })).body.items;
   assert.equal(hist.length, 1); assert.ok(hist[0].verified); ok('referral history');
+
+  section('website sign-up');
+  {
+    const wreg = (email, extra = {}) => call('POST', '/api/web-register', { body: { email, password: 'pass12345', ...extra } });
+    assert.equal((await reg('apitest-x@selftest.local', 'pass12345', 'unbound:web:apitest-x@selftest.local')).status, 400); ok('launcher sign-up cannot claim the website placeholder');
+    assert.equal((await wreg('apitest-w@selftest.local', { referral_code: 'NOPE' })).status, 400); ok('website sign-up checks the referral code');
+    const C = (await wreg('apitest-w@selftest.local', { referral_code: 'apitest' })).body.token;
+    assert.ok(C); ok('website sign-up returns a web token');
+    assert.equal((await wreg('apitest-w@selftest.local')).status, 400); ok('website sign-up rejects a taken e-mail');
+    assert.equal((await call('POST', '/api/rooms', { token: C, body: {} })).status, 403); ok('website account token is still web-scoped');
+    assert.equal((await call('POST', '/api/send-verify-email', { token: C, body: { new_email: 'apitest-evil@selftest.local' } })).status, 403); ok('web token cannot change the contact e-mail');
+    await call('POST', '/api/send-verify-email', { token: C });
+    const code = (await codeFrom(/\[VERIFY CODE\] apitest-w@selftest\.local → (\d{6})/g))[1];
+    assert.equal((await call('POST', '/api/verify-email', { token: C, body: { code } })).body.success, true); ok('web token verifies its own e-mail');
+    assert.equal((await call('GET', '/api/user-status', { token: C })).body.sapphires, 0); ok('referral welcome bonus waits for a PC');
+    assert.equal((await call('POST', '/api/pay/order', { token: C, body: { id: 'nope' } })).status, 404); ok('web token can poll orders');
+    assert.notEqual((await call('POST', '/api/activate-key', { token: C, body: { key_code: 'NOPE-NOPE' } })).status, 403); ok('web token can redeem a code');
+    const login = (email, hwid) => call('POST', '/api/login', { body: { email, password: 'pass12345', hwid } });
+    const L = (await login('apitest-w@selftest.local', 'hw-w')).body.token;
+    assert.ok(L); ok('first launcher login binds the PC');
+    assert.equal((await call('GET', '/api/user-status', { token: L })).body.sapphires, 25); ok('welcome bonus paid on the first launcher login');
+    await login('apitest-w@selftest.local', 'hw-w');
+    assert.equal((await call('GET', '/api/user-status', { token: L })).body.sapphires, 25); ok('bonus paid once');
+    const D = (await wreg('apitest-v@selftest.local')).body.token;
+    await call('POST', '/api/send-verify-email', { token: D });
+    await call('POST', '/api/verify-email', { token: D, body: { code: (await codeFrom(/\[VERIFY CODE\] apitest-v@selftest\.local → (\d{6})/g))[1] } });
+    assert.equal((await login('apitest-v@selftest.local', 'hw-w')).status, 403); ok('a second website account cannot bind an owned PC');
+  }
   assert.equal((await call('POST', '/api/login', { body: { email: 'apitest-a@selftest.local', password: 'pass12345', hwid: 'someone-else' } })).status, 403); ok('verified account is bound to its hardware');
   assert.equal((await reg('apitest-x@selftest.local', 'pass12345', 'hw-a')).status, 400); ok('a verified account keeps its hardware (an unverified one would not)');
 

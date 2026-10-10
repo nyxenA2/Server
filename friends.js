@@ -117,7 +117,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   }
 
   app.get('/api/friends', (req, res) => {
-    const user = requireAuth(req, res);
+    const user = requireAuth(req, res, { allowWeb: true });
     if (!user) return;
     const me = user.email;
     const friends = [], incoming = [], outgoing = [];
@@ -134,7 +134,8 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
       incoming,
       outgoing,
       blocked: db.listBlocked(me).map((e) => card(e, false)),
-      coop: coop ? coopView(coop, me) : null,
+      // Co-op carries relay credentials: not for website tokens.
+      coop: coop && req._jwt.scope !== 'web' ? coopView(coop, me) : null,
     });
   });
 

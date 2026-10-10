@@ -15,7 +15,8 @@ const router = express.Router();
 // `?slim=1` omits depots (~70% of bytes); fetched per game on install.
 const listOf = (req, games) => {
   const list = withDescs(games);
-  return req.query.slim === '1' ? list.map(({ depots: _depots, ...g }) => g) : list;
+  // Website tokens always get the slim list.
+  return req.query.slim === '1' || req._jwt?.scope === 'web' ? list.map(({ depots: _depots, ...g }) => g) : list;
 };
 
 router.get('/api/games', (req, res) => {
@@ -57,7 +58,7 @@ router.get('/api/unique-games', (req, res) => {
 });
 
 router.get('/api/adult-games', (req, res) => {
-  let user = requireAuth(req, res);
+  let user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   user = freshUser(user);
   res.json({ games: listOf(req, catalog.adultGames), canDownload: ['VIP', 'PRO', 'MAX', 'STAFF'].includes(user.tier), userTier: user.tier });

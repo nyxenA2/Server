@@ -432,6 +432,12 @@ const stmtUpsertSteamDesc   = db.prepare(`
   ON CONFLICT(game_id) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at
 `);
 
+const stmtGetAllSteamGenres = db.prepare('SELECT game_id, genres FROM steam_genre_cache');
+const stmtUpsertSteamGenres = db.prepare(`
+  INSERT INTO steam_genre_cache (game_id, genres, updated_at) VALUES (@game_id, @genres, @updated_at)
+  ON CONFLICT(game_id) DO UPDATE SET genres = excluded.genres, updated_at = excluded.updated_at
+`);
+
 const stmtGetRental = db.prepare('SELECT * FROM game_rentals WHERE email = ? AND game_id = ?');
 const stmtUpsertRental = db.prepare(`
   INSERT INTO game_rentals (email, game_id, game_name, section, expires_at)
@@ -477,6 +483,16 @@ function getAllSteamDescs() {
   for (const row of stmtGetAllSteamDescs.all()) out[row.game_id] = row.description;
   return out;
 }
+function getAllSteamGenres() {
+  const out = {};
+  for (const row of stmtGetAllSteamGenres.all()) {
+    try { out[row.game_id] = JSON.parse(row.genres); } catch { /* skip corrupt row */ }
+  }
+  return out;
+}
+function saveSteamGenres(gameId, genres) {
+  stmtUpsertSteamGenres.run({ game_id: String(gameId), genres: JSON.stringify(genres), updated_at: Date.now() });
+}
 function saveSteamDesc(gameId, description) {
   stmtUpsertSteamDesc.run({ game_id: String(gameId), description, updated_at: Date.now() });
 }
@@ -514,7 +530,7 @@ module.exports = {
   getReferralPayouts, getReferralEarnings, getEarners,
   recordGameActivation, recordUserActivation, hasUserActivation, getUserActivations, syncUserLibrary, getTopGames,
   hasReferralPayoutFor,
-  getAllSteamDescs, saveSteamDesc,
+  getAllSteamDescs, saveSteamDesc, getAllSteamGenres, saveSteamGenres,
   getRental, getActiveRentals, rentGameTx,
   addReferralPaid, getReferralPaid, getReferralPaidList,
   stampNewUser, getUserMeta, getEmailByPublicId,

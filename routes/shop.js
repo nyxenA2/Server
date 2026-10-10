@@ -23,14 +23,23 @@ const GGSEL_API = 'https://seller.ggsel.com/api_sellers/api';
 const GGSEL_CODE_RE = /^[A-Za-z0-9]{8,32}$/;
 let ggselToken = null; // { token, exp }
 
-async function ggselFetch(pathAndQuery, init = {}) {
-  const r = await fetch(`${GGSEL_API}${pathAndQuery}`, {
-    ...init,
-    headers: { Accept: 'application/json', 'Content-Type': 'application/json', locale: 'ru', ...init.headers },
-    signal: AbortSignal.timeout(10000),
-  });
+// Every GGsel call here only reads (login, price list, order lookup), so one retry after a timeout or 5xx is safe.
+async function ggselFetch(pathAndQuery, init = {}, attempt = 0) {
+  const where = pathAndQuery.split('?')[0];
+  let r;
+  try {
+    r = await fetch(`${GGSEL_API}${pathAndQuery}`, {
+      ...init,
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', locale: 'ru', ...init.headers },
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (e) {
+    if (attempt) throw e;
+    return ggselFetch(pathAndQuery, init, 1);
+  }
   if (r.status === 404) return null;
-  if (!r.ok) throw new Error(`GGsel ${pathAndQuery.split('?')[0]} HTTP ${r.status}`);
+  if (r.status >= 500 && !attempt) return ggselFetch(pathAndQuery, init, 1);
+  if (!r.ok) throw new Error(`GGsel ${where} HTTP ${r.status}`);
   return r.json();
 }
 
@@ -91,36 +100,47 @@ const PRICES = {
 
 // Public price list for the Plans page: GGSEL_GOODS lots with GGsel's RUB/USD prices.
 const SHOP_TTL = 60 * 60 * 1000;
+const SHOP_RETRY = 2 * 60 * 1000; // after a failed refresh, serve the stale list this long before asking GGsel again
 let shopCache = null; // { at, lots }
+let shopRefresh = null; // one GGsel request at a time, however many visitors arrive
+
+async function loadShopLots() {
+  const goods = JSON.parse(process.env.GGSEL_GOODS || '{}');
+  const token = await ggselAuth();
+  const r = await ggselFetch(`/seller-goods?token=${encodeURIComponent(token)}`, {
+    method: 'POST',
+    body: JSON.stringify({ id_seller: Number(process.env.GGSEL_SELLER_ID), rows: 100, page: 1, currency: 'RUB', lang: 'ru-RU', show_hidden: 0 }),
+  });
+  return ((r && r.rows) || [])
+    .filter(row => goods[String(row.id_goods)])
+    .map(row => ({
+      id: row.id_goods,
+      url: `https://ggsel.net/catalog/product/${row.id_goods}`,
+      price_rub: Number(row.price_rur),
+      price_usd: Number(row.price_usd),
+      ...goods[String(row.id_goods)],
+    }));
+}
+
 router.get('/api/shop', async (_req, res) => {
-  if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return res.json({ lots: shopCache.lots, rentals: RENTAL_PRICES, prices: PRICES });
+  const reply = (lots) => res.json({ lots, rentals: RENTAL_PRICES, prices: PRICES });
+  if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return reply(shopCache.lots);
   try {
-    const goods = JSON.parse(process.env.GGSEL_GOODS || '{}');
-    const token = await ggselAuth();
-    const r = await ggselFetch(`/seller-goods?token=${encodeURIComponent(token)}`, {
-      method: 'POST',
-      body: JSON.stringify({ id_seller: Number(process.env.GGSEL_SELLER_ID), rows: 100, page: 1, currency: 'RUB', lang: 'ru-RU', show_hidden: 0 }),
-    });
-    const lots = ((r && r.rows) || [])
-      .filter(row => goods[String(row.id_goods)])
-      .map(row => ({
-        id: row.id_goods,
-        url: `https://ggsel.net/catalog/product/${row.id_goods}`,
-        price_rub: Number(row.price_rur),
-        price_usd: Number(row.price_usd),
-        ...goods[String(row.id_goods)],
-      }));
-    shopCache = { at: Date.now(), lots };
-    res.json({ lots, rentals: RENTAL_PRICES, prices: PRICES });
+    shopRefresh ??= loadShopLots().finally(() => { shopRefresh = null; });
+    shopCache = { at: Date.now(), lots: await shopRefresh };
+    reply(shopCache.lots);
   } catch (e) {
     console.error('[SHOP]', e.message);
-    if (shopCache) return res.json({ lots: shopCache.lots, rentals: RENTAL_PRICES, prices: PRICES });
+    if (shopCache) {
+      shopCache.at = Date.now() - SHOP_TTL + SHOP_RETRY;
+      return reply(shopCache.lots);
+    }
     res.status(502).json({ error: 'Shop unavailable', rentals: RENTAL_PRICES, prices: PRICES });
   }
 });
 
 router.post('/api/activate-key', authLimiter, async (req, res) => {
-  let user = requireAuth(req, res);
+  let user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   if (user.email_verified !== 1)
     return res.status(403).json({ error: 'Email not verified' });

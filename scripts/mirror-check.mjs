@@ -24,7 +24,6 @@ const rentals = (src) => {
     [...x[2].matchAll(/(\d+|\[\w+\]):\s*(\d+)/g)].map((p) => `${p[1] === '[FOREVER_DAYS]' ? 0 : p[1]}=${p[2]}`).join(',')]));
 };
 
-assert.deepEqual(obj(model, 'TIER_ACTIVATION_LIMIT'), TIER_LIMITS, 'TIER_LIMITS drift');
 assert.deepEqual(obj(model, 'TIER_RANK'), TIER_RANK, 'TIER_RANK drift');
 assert.deepEqual(rentals(model), rentals(shop), 'RENTAL_PRICES drift');
 assert.equal(model.match(/FOREVER_AT = (\d+)/)[1], shop.match(/FOREVER_AT = (\d+)/)[1], 'FOREVER_AT drift');

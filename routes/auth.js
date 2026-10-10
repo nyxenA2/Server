@@ -47,30 +47,36 @@ function deviceClaims(req, res, email) {
   return { did };
 }
 
-router.post('/api/register', authLimiter, async (req, res) => {
-  const { password, hwid, referral_code } = req.body;
+// Accounts made on the website hold this placeholder until the first launcher login binds a PC (see /api/login).
+// Clients can't send it: /api/register rejects any 'unbound:' hwid.
+const WEB_HWID = 'unbound:web:';
+const webOnly = (user) => String(user.hwid).startsWith(WEB_HWID);
+
+// Shared checks for /api/register and /api/web-register; answers the request itself and returns null on a bad field.
+function signupFields(req, res, hwid) {
+  const { password, referral_code } = req.body;
   const email = normEmail(req.body.email);
-  if (!email || !password || !hwid)
-    return res.status(400).json({ error: 'Missing fields' });
-  if (tooLong(email, 254) || tooLong(password, 200) || tooLong(hwid, 256) || tooLong(referral_code, 64))
-    return res.status(400).json({ error: 'Field too long' });
-  if (!EMAIL_RE.test(email))
-    return res.status(400).json({ error: 'Invalid email address' });
-  if (isDisposableEmail(email))
-    return res.status(400).json({ error: 'Disposable email' });
-  if (typeof password !== 'string' || password.length < 8)
-    return res.status(400).json({ error: 'Password too short (min 8)' });
-  if (db.getUserByEmail(email))
-    return res.status(400).json({ error: 'User exists' });
-  if (String(hwid).startsWith('unbound:'))
-    return res.status(400).json({ error: 'Invalid hardware id' });
-  let resolvedReferral = null;
+  if (!email || !password || !hwid) { res.status(400).json({ error: 'Missing fields' }); return null; }
+  if (tooLong(email, 254) || tooLong(password, 200) || tooLong(hwid, 256) || tooLong(referral_code, 64)) { res.status(400).json({ error: 'Field too long' }); return null; }
+  if (!EMAIL_RE.test(email)) { res.status(400).json({ error: 'Invalid email address' }); return null; }
+  if (isDisposableEmail(email)) { res.status(400).json({ error: 'Disposable email' }); return null; }
+  if (typeof password !== 'string' || password.length < 8) { res.status(400).json({ error: 'Password too short (min 8)' }); return null; }
+  if (db.getUserByEmail(email)) { res.status(400).json({ error: 'User exists' }); return null; }
+  let referral = null;
   if (referral_code?.trim()) {
-    const code = referral_code.trim().toUpperCase();
-    if (!db.getUserByReferralCode(code))
-      return res.status(400).json({ error: 'Invalid referral code' });
-    resolvedReferral = code;
+    referral = referral_code.trim().toUpperCase();
+    if (!db.getUserByReferralCode(referral)) { res.status(400).json({ error: 'Invalid referral code' }); return null; }
   }
+  return { email, password, referral };
+}
+
+router.post('/api/register', authLimiter, async (req, res) => {
+  const { hwid } = req.body;
+  if (hwid && String(hwid).startsWith('unbound:'))
+    return res.status(400).json({ error: 'Invalid hardware id' });
+  const f = signupFields(req, res, hwid);
+  if (!f) return;
+  const { email, password, referral: resolvedReferral } = f;
   const hashedPassword = await bcrypt.hash(password, 10);
   // Re-check after await: hwid may be claimed meanwhile.
   if (!freeHwidForClaim(hwid, email))
@@ -88,6 +94,24 @@ router.post('/api/register', authLimiter, async (req, res) => {
   if (!dev) return;
   // Referral sapphires: friend's 25 on email verify, referrer's bonus on first purchase.
   const token = jwt.sign({ email, ...(dev.did ? { did: dev.did } : { hwid }), tv: 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
+  res.json({ token });
+});
+
+// Website sign-up: no PC yet, web-scope token. The PC is bound on the first launcher login, where the
+// one-account-per-PC check (freeHwidForClaim) applies as for any unbound account.
+router.post('/api/web-register', authLimiter, async (req, res) => {
+  const email = normEmail(req.body.email);
+  const f = signupFields(req, res, email && `${WEB_HWID}${email}`);
+  if (!f) return;
+  const hashedPassword = await bcrypt.hash(f.password, 10);
+  try {
+    db.createUser({ email: f.email, password: hashedPassword, hwid: `${WEB_HWID}${f.email}`, referred_by: f.referral });
+    db.noteAccountIp(f.email, req.ip);
+  } catch (e) {
+    if (e.message === 'EMAIL_EXISTS' || e.message === 'HWID_EXISTS') return res.status(400).json({ error: 'User exists' });
+    throw e;
+  }
+  const token = jwt.sign({ email: f.email, scope: 'web', tv: 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
   res.json({ token });
 });
 
@@ -122,6 +146,12 @@ router.post('/api/login', authLimiter, async (req, res) => {
     // Right password: not a failed login.
     if (!canRebind) return res.status(403).json({ error: 'Hardware mismatch' });
     db.rebindHwid(auth.user.email, hwid);
+  }
+  // First launcher login of a website account: mark it as having a PC (device logins keep the old hwid)
+  // and pay the referral welcome bonus /api/verify-email held back.
+  if (webOnly(auth.user)) {
+    if (webOnly(db.getUserByEmail(auth.user.email))) db.rebindHwid(auth.user.email, `unbound:${auth.user.email}`);
+    if (auth.user.email_verified === 1 && auth.user.referred_by) db.addSapphires(auth.user.email, 25);
   }
   db.noteAccountIp(auth.user.email, req.ip);
   const token = jwt.sign({ email, ...(dev.did ? { did: dev.did } : { hwid }), tv: auth.user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
@@ -200,9 +230,11 @@ router.post('/api/reset-password', codeLimiter, async (req, res) => {
 });
 
 router.post('/api/send-verify-email', codeLimiter, async (req, res) => {
-  const user = requireAuth(req, res);
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   const { new_email } = req.body;
+  // Changing the contact email from a web token would let a leaked token take over password resets.
+  if (new_email && req._jwt.scope === 'web') return res.status(403).json({ error: 'Web session cannot perform this action' });
 
   const targetEmail = new_email ? String(new_email).trim().toLowerCase() : (user.contact_email || user.email);
   if (tooLong(targetEmail, 254) || !EMAIL_RE.test(targetEmail))
@@ -230,7 +262,7 @@ router.post('/api/send-verify-email', codeLimiter, async (req, res) => {
 });
 
 router.post('/api/verify-email', codeLimiter, async (req, res) => {
-  const user = requireAuth(req, res);
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   const { code } = req.body;
   if (!code) return res.status(400).json({ error: 'Missing code' });
@@ -251,7 +283,8 @@ router.post('/api/verify-email', codeLimiter, async (req, res) => {
   db.saveUser({ ...user, ...updates });
 
   // Welcome bonus 25 sapphires on email verify; referrer waits for first purchase.
-  if (wasFirstVerification && user.referred_by) db.addSapphires(user.email, 25);
+  // Website accounts get it on their first launcher login instead, so signups without a PC can't farm it.
+  if (wasFirstVerification && user.referred_by && !webOnly(user)) db.addSapphires(user.email, 25);
 
   res.json({ success: true, contact_email: updates.contact_email || user.contact_email || null });
 });
