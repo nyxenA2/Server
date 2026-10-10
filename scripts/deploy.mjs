@@ -16,10 +16,10 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOT_ROOT = path.join(ROOT, '..', 'DiscordBot');
 const SITE_ROOT = path.join(ROOT, '..', 'NovaWebsite');
 const VERSION_FILE = 'deploy-version.json'; // gitignored, written per deploy
-const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'package.json', 'package-lock.json', 'mods.js', 'scripts/catalog-cli.mjs', 'scripts/lib/gameZip.mjs', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js', VERSION_FILE];
+const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'store', 'package.json', 'package-lock.json', 'mods.js', 'scripts/catalog-cli.mjs', 'scripts/lib/gameZip.mjs', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js', VERSION_FILE];
 const BOT_CODE = ['index.js', 'deploy-commands.js', 'package.json', 'package-lock.json', 'knowledge.md', 'commands', 'lib'];
 // Repo-owned folders: files missing from the new tarball are deleted.
-const SERVER_OWNED = ['lib', 'routes'];
+const SERVER_OWNED = ['lib', 'routes', 'store'];
 const BOT_OWNED = ['commands', 'lib'];
 
 const args = new Set(process.argv.slice(2));
@@ -157,11 +157,14 @@ try {
     );
   }
 
-  // Static export, swapped in with --delete to drop stale chunks.
+  // Static export, swapped in with --delete for pages. _next/static is kept: browsers holding a cached page of the
+  // previous build still load its hashed CSS/JS (deleting them left the site unstyled after the 2026-10-10 deploy).
+  // Chunks older than 14 days are dropped.
   if (doSite) {
     steps.push(
       `mkdir site && tar xzf ${tag}-site.tgz -C site --no-same-owner && chmod -R a+rX site`,
-      `rsync -a --delete site/ ${SITE_DIR}/ && echo "site updated"`,
+      `rsync -a --delete --exclude /_next/static/ site/ ${SITE_DIR}/ && rsync -a site/_next/static/ ${SITE_DIR}/_next/static/ && echo "site updated"`,
+      `find ${SITE_DIR}/_next/static -type f -mtime +14 -delete`,
     );
   }
 
