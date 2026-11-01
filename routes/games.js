@@ -91,7 +91,10 @@ router.get('/api/games/lookup', gameLookupLimiter, async (req, res) => {
 });
 
 router.post('/api/games/request', gameRequestLimiter, async (req, res) => {
-  if (!requireAuth(req, res)) return;
+  const user = requireAuth(req, res);
+  if (!user) return;
+  // Throwaway accounts must not fill the catalog.
+  if (user.email_verified !== 1) return res.status(403).json({ error: 'Email not verified' });
   const appId = String(req.body?.appId ?? '');
   if (!/^\d{1,10}$/.test(appId)) return res.status(400).json({ error: 'Invalid appId' });
   try {

@@ -61,6 +61,9 @@ systemctl restart coturn
 mkdir -p /var/www/$SITE
 rm -f /etc/nginx/sites-enabled/default
 cp "$DIR/deploy/nginx-nova.conf" /etc/nginx/conf.d/nova.conf
+# Ubuntu's 768 connections per worker run out first under a flood (a proxied request holds two).
+sed -i 's/worker_connections [0-9]*;/worker_connections 8192;/' /etc/nginx/nginx.conf
+grep -q '^worker_rlimit_nofile' /etc/nginx/nginx.conf || sed -i '1i worker_rlimit_nofile 32768;' /etc/nginx/nginx.conf
 nginx -t && systemctl reload nginx
 
 # ── TLS: only for names that already point at this machine ────────────────────

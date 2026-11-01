@@ -9,6 +9,7 @@ const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { ROOT } = require('../lib/config');
 const { reloadGamesNow } = require('../lib/catalog');
+const { isSafeLua } = require('../lib/mhImport');
 
 const run = promisify(execFile);
 const router = express.Router();
@@ -112,7 +113,7 @@ router.put('/api/bot-admin/games/manifest/:file', h(async (req, res) => {
 router.post('/api/bot-admin/games/add', h(async (req, res) => {
   const { name, category, lobby, depots, lua } = req.body || {};
   const id = appIdOf(req.body?.appId);
-  if (!CATEGORIES.includes(category) || typeof name !== 'string' || typeof lua !== 'string' || !lua.includes(`addappid(${id})`))
+  if (!CATEGORIES.includes(category) || typeof name !== 'string' || !isSafeLua(lua, id))
     throw fail(400, 'Плохие данные игры');
   /** @type {{ id: string, name: string, category: string, online: boolean, lobby?: boolean, depots?: unknown[] }} */
   const entry = { id, name, category, online: false, ...(lobby && { lobby: true }) };
@@ -127,7 +128,7 @@ router.post('/api/bot-admin/games/add', h(async (req, res) => {
 // Existing game gets a new .lua; the old one goes to backups/games/.
 router.post('/api/bot-admin/games/lua', h(async (req, res) => {
   const id = appIdOf(req.body?.appId);
-  if (typeof req.body?.lua !== 'string' || !req.body.lua.includes(`addappid(${id})`)) throw fail(400, 'Файл не от этой игры');
+  if (!isSafeLua(req.body?.lua, id)) throw fail(400, 'Файл не от этой игры или содержит не только addappid/setManifestid/addtoken');
   const file = path.join(LUA_DIR, `${id}.lua`);
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
   if (fs.existsSync(file)) fs.copyFileSync(file, path.join(BACKUP_DIR, `${id}.${Date.now()}.lua`));
