@@ -44,6 +44,8 @@ ENV
   chmod 600 .env
   echo "NEW .env created (fresh secrets). Fill SMTP_* in $DIR/.env"
 fi
+# nginx (www-data) streams game files from $DIR/storage via X-Accel-Redirect: it must be able to traverse /root (execute only, no listing).
+chmod o+x /root
 pm2 describe grim-server >/dev/null 2>&1 || pm2 start server.js --name grim-server --time
 pm2 save >/dev/null
 pm2 startup systemd -u root --hp /root 2>&1 | tail -1 >/dev/null || true
