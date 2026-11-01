@@ -786,5 +786,6 @@
   {"id":"2330500","name":"BETON BRUTAL","category":"standard","online":false,"depots":[{"id":"2330501","manifest":"2582563215215771533"}]},
   {"id":"2328750","name":"My Little Universe","category":"standard","online":false,"depots":[{"id":"2328751","manifest":"3742591357390893280"},{"id":"2328752","manifest":"3141270117474777348"}]},
   {"id":"1990260","name":"Phantom Tentacle","category":"adult","online":false,"depots":[{"id":"1990261","manifest":"378074674521572647"},{"id":"2070370","manifest":"3768191158818919137"}]},
-  {"id":"2193070","name":"Returning To Mia","category":"adult","online":false,"depots":[{"id":"2193071","manifest":"6423447294869967739"}]}
+  {"id":"2193070","name":"Returning To Mia","category":"adult","online":false,"depots":[{"id":"2193071","manifest":"6423447294869967739"}]},
+  {"id":"2344520","name":"Diablo® IV","category":"unique","online":false,"lobby":true}
 ]}
