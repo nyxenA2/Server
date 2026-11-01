@@ -1,4 +1,4 @@
-// SSH/SCP plumbing for VPS scripts. Passphrase from the DPAPI secret makes a temporary unencrypted key, deleted by close().
+// SSH/SCP plumbing for VPS scripts. A passphrase from the DPAPI secret makes a temporary unencrypted key, deleted by close().
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -13,7 +13,9 @@ export function openVps() {
   try {
     const key = path.join(tmp, 'k');
     copyFileSync(path.join(os.homedir(), '.ssh', 'id_ed25519'), key);
-    execFileSync('ssh-keygen', ['-p', '-P', loadPassphrase(), '-N', '', '-f', key], { stdio: 'ignore' });
+    // No saved passphrase = the key has none (a fresh VPS key from CLAUDE.md): use it as is.
+    const pass = loadPassphrase();
+    if (pass) execFileSync('ssh-keygen', ['-p', '-P', pass, '-N', '', '-f', key], { stdio: 'ignore' });
     const opts = ['-i', key, '-o', 'BatchMode=yes'];
     return {
       /** Runs `cmd` on the VPS; optional `input` is piped to its stdin. Returns stdout. */

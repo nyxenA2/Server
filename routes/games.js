@@ -13,10 +13,18 @@ const { catalog, userCanDownloadApp, withDescs } = require('../lib/catalog');
 const router = express.Router();
 
 // `?slim=1` omits depots (~70% of bytes); fetched per game on install.
+// The built list is cached per list+slim for 60s (descriptions trickle in from the Steam prefetch); a catalog reload swaps the arrays, so the array identity is part of the key.
+const bodyCache = new Map();
 const listOf = (req, games) => {
+  const slim = req.query.slim === '1' || req._jwt?.scope === 'web';
+  const hit = bodyCache.get(slim);
+  const ent = hit?.get(games);
+  if (ent && Date.now() - ent.at < 60_000) return ent.body;
   const list = withDescs(games);
-  // Website tokens always get the slim list.
-  return req.query.slim === '1' || req._jwt?.scope === 'web' ? list.map(({ depots: _depots, ...g }) => g) : list;
+  const body = slim ? list.map(({ depots: _depots, ...g }) => g) : list;
+  if (!hit) bodyCache.set(slim, new WeakMap());
+  bodyCache.get(slim).set(games, { at: Date.now(), body });
+  return body;
 };
 
 router.get('/api/games', (req, res) => {

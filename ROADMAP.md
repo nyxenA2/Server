@@ -26,6 +26,17 @@ Applied: helmet, CORS allowlist, rate limiting, timingSafeEqual (see commit).
   and reset/verify code try caps, comp keys pay no commission by default,
   disposable e-mails refused, referrer bonus on the friend's first purchase.
 
+- **Review fixes (2026-10-31):** game activations need a verified e-mail; sign-up refuses
+  "+tag" aliases and gmail dot tricks of a taken mailbox (`canonEmail`); parallel first launcher
+  logins no longer pay the 25-sapphire referral bonus more than once; login lockout also counts
+  failures per e-mail across all IPs (40 per 15 min); the WebSocket relay needs a verified e-mail
+  and caps 2 MB/s per connection; users columns live in one list (`USER_COLS` in db.js) and
+  referral/contact e-mail lookups are map lookups; the daily streak rolls over at Moscow midnight.
+- **Payment system removed (2026-10-31)**: `routes/pay.js`, `lib/wallet.js`, `lib/assetpay.js`,
+  the GGsel lots and the wallet/GGsel scripts are gone, and so is the site's checkout. Plans are
+  bought through a Discord ticket and granted by an admin (`/api/bot-admin/user/tier`). The
+  `orders` table stays as history. Plans now also come as 1, 7 and 14 days (`TIER_PRICES`).
+
 ## Not yet done
 
 - **Library guard is client-side.** `.lua` files copied away by hand survive it;

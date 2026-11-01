@@ -1,10 +1,7 @@
 // P2P lobby rooms + WebRTC signaling + TURN credentials.
-// Rides friends.js SSE; clients answer via POST. Rooms in memory only. Identity outward: nickname.
+// Rides friends.js SSE; clients answer via POST. Rooms in memory, snapshotted across restarts (see the end). Identity outward: nickname.
 const crypto    = require('crypto');
-const rateLimit = require('express-rate-limit');
-const { WebSocketServer } = require('ws');
-const { userFromBearer } = require('./lib/auth');
-const { inUseElsewhere } = require('./lib/sessions');
+const rateLimit = require('express-rate-limit').default; // .default: same function, and what its CJS types export
 const { PUBLIC_HOST } = require('./lib/config');
 
 const MAX_ROOMS        = 500;
@@ -17,29 +14,34 @@ const NET_STATES       = new Set(['off', 'starting', 'ready', 'adapter', 'error'
 const CODE_RE          = /^[A-Za-z0-9_-]{1,32}$/; // a Photon room code shared in a lobby
 const TURN_TTL_S       = 3600;
 
-module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, friends, gameName, isOnlineGame, gameNetwork = () => null }) {
+module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, friends, gameName, isOnlineGame, gameNetwork = /** @type {(id: string) => { network?: 'photon_cloud' | 'addon', joinArgs?: string | null } | null} */ ((_id) => null) }) {
   const { send, statusOf, avatarUrl, friendByHandle } = friends;
   const rooms = new Map(); // id -> { id, appId, name, host, max, members:Set<email>, slots:Map<email,1..16>, mode: 'off'|'net'|'game', createdAt }
   const roomOf = new Map(); // email -> roomId
   const offlineSince = new Map(); // email -> first time seen without presence (see the sweep below)
 
-  const nickOf = (email) => db.getProfile(email).nickname;
-  const view = (r) => ({
-    id: r.id, appId: r.appId, game: gameName(r.appId), name: r.name,
-    host: nickOf(r.host), players: r.members.size, max: r.max,
-    members: [...r.members].map(nickOf),
-    // Per-member slot: last octet of 10.77.0.<slot>.
-    slots: Object.fromEntries([...r.members].map((m) => [nickOf(m), r.slots.get(m)])),
-    avatars: Object.fromEntries([...r.members].map((m) => [nickOf(m), avatarUrl(m)])),
-    // Host-set: 'off' | 'net' | 'game'; members follow.
-    mode: r.mode,
-    // Photon: shared in-game room code ('' = none) and catalog launch args ({code}).
-    network: gameNetwork(r.appId)?.network ?? null,
-    joinArgs: gameNetwork(r.appId)?.joinArgs ?? null,
-    code: r.code,
-    // Member network state (NET_STATES); missing = older launcher.
-    net: Object.fromEntries([...r.members].filter((m) => r.net.has(m)).map((m) => [nickOf(m), r.net.get(m)])),
-  });
+  const nickOf = (email) => db.getNickname(email);
+  /** @returns {import('./contract/api.js').RoomView} */
+  const view = (r) => {
+    const nicks = [...r.members].map((m) => [m, nickOf(m)]); // one lookup per member
+    const net = gameNetwork(r.appId);
+    return {
+      id: r.id, appId: r.appId, game: gameName(r.appId), name: r.name,
+      host: nicks.find(([m]) => m === r.host)?.[1] ?? nickOf(r.host), players: r.members.size, max: r.max,
+      members: nicks.map(([, n]) => n),
+      // Per-member slot: last octet of 10.77.0.<slot>.
+      slots: Object.fromEntries(nicks.map(([m, n]) => [n, r.slots.get(m)])),
+      avatars: Object.fromEntries(nicks.map(([m, n]) => [n, avatarUrl(m)])),
+      // Host-set: 'off' | 'net' | 'game'; members follow.
+      mode: r.mode,
+      // Photon: shared in-game room code ('' = none) and catalog launch args ({code}).
+      network: net?.network ?? null,
+      joinArgs: net?.joinArgs ?? null,
+      code: r.code,
+      // Member network state (NET_STATES); missing = older launcher.
+      net: Object.fromEntries(nicks.filter(([m]) => r.net.has(m)).map(([m, n]) => [n, r.net.get(m)])),
+    };
+  };
   const freeSlot = (r) => { const used = new Set(r.slots.values()); let n = 1; while (used.has(n)) n++; return n; };
   const broadcast = (r, event, except) => { for (const m of r.members) if (m !== except) send(m, event); };
 
@@ -48,13 +50,12 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     const r = rooms.get(roomOf.get(email));
     roomOf.delete(email);
     offlineSince.delete(email);
-    closeRelay(email);
     if (!r) return;
     r.members.delete(email);
     r.slots.delete(email);
     r.net.delete(email);
     if (r.host === email) {
-      for (const m of r.members) { roomOf.delete(m); closeRelay(m); }
+      for (const m of r.members) roomOf.delete(m);
       for (const m of [...r.members, email]) send(m, { type: 'room_closed', roomId: r.id }); // incl. the host's own helper
       rooms.delete(r.id);
       return;
@@ -118,8 +119,9 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     r.slots.set(user.email, freeSlot(r));
     r.members.add(user.email);
     roomOf.set(user.email, r.id);
-    broadcast(r, { type: 'room', room: view(r), joined: nickOf(user.email) }, user.email);
-    res.json({ room: view(r) });
+    const room = view(r);
+    broadcast(r, { type: 'room', room, joined: nickOf(user.email) }, user.email);
+    res.json({ room });
   });
 
   // Invite a friend: `room_invite` event; join is the normal /join (404/409 if gone).
@@ -148,8 +150,9 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     if (r.host !== user.email) return res.status(403).json({ error: 'Режим сети включает только хост' });
     if (!MODES.has(req.body?.mode)) return res.status(400).json({ error: 'mode: off | net | game' });
     r.mode = req.body.mode;
-    broadcast(r, { type: 'room', room: view(r) }, user.email);
-    res.json({ room: view(r) });
+    const room = view(r);
+    broadcast(r, { type: 'room', room }, user.email);
+    res.json({ room });
   });
 
   // Member reports its network state.
@@ -159,11 +162,11 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     const r = rooms.get(roomOf.get(user.email));
     if (!r) return res.status(409).json({ error: 'Ты не в комнате' });
     if (!NET_STATES.has(req.body?.state)) return res.status(400).json({ error: 'state: off | starting | ready | adapter | error' });
-    if (r.net.get(user.email) !== req.body.state) {
-      r.net.set(user.email, req.body.state);
-      broadcast(r, { type: 'room', room: view(r) }, user.email);
-    }
-    res.json({ room: view(r) });
+    const changed = r.net.get(user.email) !== req.body.state;
+    r.net.set(user.email, req.body.state);
+    const room = view(r);
+    if (changed) broadcast(r, { type: 'room', room }, user.email);
+    res.json({ room });
   });
 
   // Member shares the Photon room code ('' clears).
@@ -176,8 +179,9 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
     if (code && !CODE_RE.test(code)) return res.status(400).json({ error: 'Код: латиница, цифры, - и _, до 32 символов' });
     r.code = code;
-    broadcast(r, { type: 'room', room: view(r) }, user.email);
-    res.json({ room: view(r) });
+    const room = view(r);
+    broadcast(r, { type: 'room', room }, user.email);
+    res.json({ room });
   });
 
   // Host starts the game for everyone.
@@ -207,7 +211,8 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     const { to, kind, data } = req.body ?? {};
     if (!KINDS.has(kind) || typeof to !== 'string') return res.status(400).json({ error: 'kind: offer | answer | ice | hello, to: ник' });
     if (JSON.stringify(data ?? null).length > MAX_SIGNAL_BYTES) return res.status(413).json({ error: 'Слишком большой сигнал' });
-    const target = [...r.members].find((m) => m !== user.email && nickOf(m) === to);
+    let target = null; // lookups only until the addressee is found (one per ICE candidate otherwise adds up)
+    for (const m of r.members) if (m !== user.email && nickOf(m) === to) { target = m; break; }
     if (!target) return res.status(404).json({ error: 'Игрока нет в комнате' });
     send(target, { type: 'signal', roomId: r.id, from: nickOf(user.email), kind, data });
     res.json({ success: true });
@@ -218,6 +223,7 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     const user = requireAuth(req, res);
     if (!user) return;
     const host = process.env.TURN_HOST || PUBLIC_HOST;
+    /** @type {{ urls: string | string[], username?: string, credential?: string }[]} */
     const iceServers = [{ urls: `stun:${host}:3478` }];
     const secret = process.env.TURN_SECRET;
     if (secret) {
@@ -234,65 +240,39 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     res.json({ rooms: [...rooms.values()].map(view) });
   });
 
-  // Drop vanished members after a grace period: flaky links must not close the host's room. A live relay socket counts as alive.
+  // Drop vanished members after a grace period: flaky links must not close the host's room.
   const ROOM_GRACE_MS = 3 * 60 * 1000;
   setInterval(() => {
     const now = Date.now();
     for (const email of [...roomOf.keys()]) {
-      if (statusOf(email) !== 'offline' || relays.has(email)) { offlineSince.delete(email); continue; }
+      if (statusOf(email) !== 'offline') { offlineSince.delete(email); continue; }
       if (!offlineSince.has(email)) offlineSince.set(email, now);
       else if (now - offlineSince.get(email) > ROOM_GRACE_MS) leave(email);
     }
   }, 15 * 1000).unref();
 
-  // ── Packet relay over WebSocket (wss://…/api/rooms/relay?room=<id>) ──────────
-  // Last-resort LAN relay on 443 when WebRTC and TURN fail. Frame: 1 byte slot + IPv4 packet;
-  // client sets destination slot, server swaps in the sender's. Empty payload = keepalive. Members of one lobby, rate/size-limited.
-  const RELAY_MAX_PKT = 1500;
-  const RELAY_MAX_PPS = 2000; // per connection; a game at 128 tick to 6 players is ~800
-  const relays = new Map(); // email -> ws
-  const wss = new WebSocketServer({ noServer: true, maxPayload: RELAY_MAX_PKT + 1, perMessageDeflate: false });
-  function closeRelay(email) {
-    const ws = relays.get(email);
-    if (!ws) return;
-    relays.delete(email);
-    ws.close(1000, 'left the lobby');
+  // ── Restarts keep lobbies: snapshot on exit (server.js) and every 30 s, restored on start ──
+  // Members come back within ROOM_GRACE_MS (launchers reconnect and re-post presence) or the sweep above drops them.
+  const SNAPSHOT_KEY = 'rooms';
+  const SNAPSHOT_MAX_AGE_MS = 10 * 60 * 1000; // down longer than this: the players are gone, start empty
+  function saveRooms() {
+    const list = [...rooms.values()].map((r) => ({ ...r, members: [...r.members], slots: [...r.slots], net: [...r.net] }));
+    db.setState(SNAPSHOT_KEY, JSON.stringify({ at: Date.now(), rooms: list }));
   }
-  function attachRelay(server) {
-    server.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url, 'http://local');
-      if (url.pathname !== '/api/rooms/relay') return socket.destroy();
-      const auth = userFromBearer(req.headers.authorization);
-      const r = auth && rooms.get(url.searchParams.get('room') || '');
-      if (!auth || !r || !r.members.has(auth.user.email) || inUseElsewhere({ _jwt: auth.decoded }, auth.user.email)) {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        return socket.destroy();
+  try {
+    const snap = JSON.parse(db.getState(SNAPSHOT_KEY) ?? 'null');
+    if (snap && Date.now() - snap.at <= SNAPSHOT_MAX_AGE_MS) {
+      for (const s of snap.rooms) {
+        const r = { ...s, members: new Set(s.members), slots: new Map(s.slots), net: new Map(s.net) };
+        rooms.set(r.id, r);
+        for (const m of r.members) roomOf.set(m, r.id);
       }
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        const email = auth.user.email;
-        relays.get(email)?.close(1000, 'replaced');
-        relays.set(email, ws);
-        let windowStart = 0, count = 0;
-        ws.on('message', (data, isBinary) => {
-          if (!isBinary || data.length < 1 || data.length > RELAY_MAX_PKT + 1) return;
-          const now = Date.now();
-          if (now - windowStart >= 1000) { windowStart = now; count = 0; }
-          if (++count > RELAY_MAX_PPS) return;
-          const room = rooms.get(roomOf.get(email));
-          if (!room) return ws.close(1000, 'no lobby');
-          const target = [...room.slots].find(([m, s]) => s === data[0] && m !== email)?.[0];
-          const tws = target && relays.get(target);
-          if (!tws || tws.readyState !== 1 || tws.bufferedAmount > 1 << 20) return;
-          const out = Buffer.from(data);
-          out[0] = room.slots.get(email);
-          tws.send(out, { binary: true });
-        });
-        ws.on('close', () => { if (relays.get(email) === ws) relays.delete(email); });
-        ws.on('error', () => {});
-      });
-    });
+      if (rooms.size) console.log(`[ROOMS] restored ${rooms.size} lobbies`);
+    }
+  } catch (e) {
+    console.error('[ROOMS] snapshot ignored:', e.message);
   }
+  setInterval(saveRooms, Number(process.env.ROOMS_SNAPSHOT_MS) || 30 * 1000).unref(); // env: selftest
 
-  // Rooms in memory: restart closes them (deploy.mjs warns).
-  return { count: () => rooms.size, attachRelay };
+  return { count: () => rooms.size, saveRooms };
 };

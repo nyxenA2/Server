@@ -3,7 +3,7 @@
 // POST /api/reports (player); GET/DELETE /api/admin/reports[/:id] (admin); GET /api/beta/ticket; GET/POST /api/admin/beta.
 const crypto = require('crypto');
 const express = require('express');
-const rateLimit = require('express-rate-limit');
+const rateLimit = require('express-rate-limit').default; // .default: same function, and what its CJS types export
 const db = require('../db');
 const { requireAuth, isAdmin, normEmail } = require('../lib/auth');
 const { adminLimiter } = require('../lib/limiters');
@@ -39,14 +39,14 @@ router.post('/api/reports', reportLimiter, (req, res) => {
 
 router.get('/api/admin/reports', adminLimiter, (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
-  res.json(db.listReports(req.query.limit).map((r) => ({ ...r, nickname: db.getProfile(r.email).nickname })));
+  res.json(db.listReports(Number(req.query.limit) || undefined).map((r) => ({ ...r, nickname: db.getNickname(r.email) })));
 });
 
 router.get('/api/admin/reports/:id', adminLimiter, (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   const r = db.getReport(req.params.id);
   if (!r) return res.status(404).json({ error: 'Not found' });
-  res.json({ ...r, nickname: db.getProfile(r.email).nickname, payload: JSON.parse(r.payload) });
+  res.json({ ...r, nickname: db.getNickname(r.email), payload: JSON.parse(r.payload) });
 });
 
 router.delete('/api/admin/reports/:id', adminLimiter, (req, res) => {
@@ -60,12 +60,12 @@ router.get('/api/beta/ticket', ticketLimiter, (req, res) => {
   const user = requireAuth(req, res);
   if (!user) return;
   const isBeta = db.isBetaTester(user.email);
-  res.json({ beta: isBeta, ticket: isBeta ? beta.issueTicket(user.email) : null });
+  res.json({ beta: isBeta, ticket: isBeta ? beta.issueTicket() : null });
 });
 
 router.get('/api/admin/beta', adminLimiter, (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
-  res.json(db.listBetaTesters().map((t) => ({ ...t, nickname: db.getProfile(t.email).nickname })));
+  res.json(db.listBetaTesters().map((t) => ({ ...t, nickname: db.getNickname(t.email) })));
 });
 
 router.post('/api/admin/beta', adminLimiter, (req, res) => {

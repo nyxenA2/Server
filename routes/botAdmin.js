@@ -15,10 +15,11 @@ const router = express.Router();
 router.use('/api/bot-admin', botAdminLimiter, (req, res, next) => {
   if (!isBotAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
   if (req.method !== 'GET') {
-    console.log(`[BOT-ADMIN] ${req.path} by discord:${req.get('x-bot-admin-actor') || '?'}`, JSON.stringify(req.body));
+    console.log(`[BOT-ADMIN] ${req.path} by discord:${req.get('x-bot-admin-actor') || '?'}`, (JSON.stringify(req.body) || '').slice(0, 300));
   }
   next();
 });
+router.use(require('./botGames')); // catalog edits for the bot; behind the secret check above
 
 function botAdminUser(req, res) {
   const email = normEmail(req.body?.email ?? req.query.email);
@@ -28,6 +29,7 @@ function botAdminUser(req, res) {
   return user;
 }
 
+/** @returns {import('../contract/api.js').BotUserCard} */
 function botAdminCard(user) {
   return {
     ...discordAccountPayload(user),
@@ -150,6 +152,7 @@ router.get('/api/bot-admin/earners', (_req, res) => {
   res.json({ earners });
 });
 
+/** @returns {import('../contract/api.js').BotPayouts} */
 function payoutsView(user) {
   const total = db.getReferralEarnings(user.email);
   const paid = db.getReferralPaid(user.email);

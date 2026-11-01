@@ -2,7 +2,7 @@
 // Outward identity: nickname or #id, never email. Presence/SSE in memory; the rest in SQLite.
 const crypto    = require('crypto');
 const dgram     = require('dgram');
-const rateLimit = require('express-rate-limit');
+const rateLimit = require('express-rate-limit').default; // .default: same function, and what its CJS types export
 const sessions  = require('./lib/sessions');
 const { PUBLIC_API, PUBLIC_HOST } = require('./lib/config');
 
@@ -28,7 +28,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
   const inviteLimiter  = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, message: { error: 'Слишком много приглашений, попробуй позже' } });
   const actionLimiter  = rateLimit({ windowMs: 10 * 60 * 1000, max: 60, message: { error: 'Слишком много действий, попробуй позже' } });
 
-  const nickOf = (email) => db.getProfile(email).nickname;
+  const nickOf = (email) => db.getNickname(email);
   const idOf = (email) => db.getUserMeta(email).public_id;
   // What other people see as this account's name.
   const nameOf = (email) => nickOf(email) ?? `#${idOf(email)}`;
@@ -109,10 +109,12 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
 
   // ── friends ────────────────────────────────────────────────────────────────
   // Content-addressed avatar URL, cached by the client.
-  const avatarUrl = (email) => { const h = db.getAvatarHash(email); return h ? `${PUBLIC_API}/api/avatar/${h}` : null; };
+  const urlOfHash = (h) => (h ? `${PUBLIC_API}/api/avatar/${h}` : null);
+  const avatarUrl = (email) => urlOfHash(db.getAvatarHash(email));
+  /** @returns {import('./contract/api.js').FriendCard} */
   function card(email, withStatus) {
-    const p = db.getProfile(email);
-    const base = { id: idOf(email), nickname: p.nickname, avatar: avatarUrl(email) };
+    const c = db.getCard(email); // one query instead of profile + meta + avatar hash
+    const base = { id: c.public_id, nickname: c.nickname, avatar: urlOfHash(c.avatar_hash) };
     return withStatus ? { ...base, status: statusOf(email), game: gameOf(email) } : base;
   }
 

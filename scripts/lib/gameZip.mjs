@@ -121,7 +121,7 @@ export function classifyGame(data, protection = [], tags = {}) {
 export async function fetchTags(appId) {
   try {
     const r = await fetch(`https://steamspy.com/api.php?request=appdetails&appid=${appId}`, { signal: AbortSignal.timeout(10000) });
-    const tags = (await r.json())?.tags;
+    const tags = (/** @type {any} */ (await r.json()))?.tags; // SteamSpy's JSON, shape-checked below
     return tags && typeof tags === 'object' && !Array.isArray(tags) ? tags : {};
   } catch {
     return {};
@@ -139,7 +139,7 @@ export async function fetchProtection(appId) {
       `https://www.pcgamingwiki.com/w/api.php?action=parse&format=json&prop=wikitext&page=${page}`,
       { headers }
     );
-    const wikitext = (await resp.json())?.parse?.wikitext?.['*'] ?? '';
+    const wikitext = (/** @type {any} */ (await resp.json()))?.parse?.wikitext?.['*'] ?? '';
     const lines = wikitext
       .split('\n')
       .filter((l) => /\{\{DRM\||Availability\/row/i.test(l) && !/removed/i.test(l));

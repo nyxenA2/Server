@@ -15,7 +15,8 @@ router.get('/api/user-status', (req, res) => {
   user = freshUser(user);
   // Caller's own Discord link (shown on the web profile).
   const discordLink = db.getDiscordLinkByEmail(user.email);
-  res.json({
+  /** @type {import('../contract/api.js').AccountStatus} */
+  const status = {
     tier:             user.tier,
     activations:      user.activations_this_cycle,
     extra:            user.extra_activations,
@@ -35,7 +36,8 @@ router.get('/api/user-status', (req, res) => {
     discord:          discordLink
       ? { id: discordLink.discord_id, linked_at: new Date(discordLink.linked_at).toISOString() }
       : null,
-  });
+  };
+  res.json(status);
 });
 
 // ── Profile customization ────────────────────────────────────────────────────

@@ -13,14 +13,19 @@ const SERVER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DBP = path.join(os.tmpdir(), `nova-rooms-selftest-${process.pid}.db`);
 const PORT = 3998, B = `http://127.0.0.1:${PORT}`;
 fs.mkdirSync(os.tmpdir() + '/nova-manifest-' + process.pid, { recursive: true });
-const srv = spawn(process.execPath, ['server.js'], {
-  cwd: SERVER_DIR,
-  env: { ...process.env, PORT, HOST: '127.0.0.1', GRIM_DB_PATH: DBP, MANIFEST_DIR: os.tmpdir() + '/nova-manifest-' + process.pid, ADMIN_SECRET: 'adminsecret', ADMIN_IPS: '', RELAY_PORT: 0, TURN_SECRET: 'testsecret', DISCORD_BOT_SECRET: 'botsecret' },
-});
 let log = '';
-srv.stdout.on('data', (d) => (log += d));
-srv.stderr.on('data', (d) => (log += d));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Same DB and env on every start: the restart check at the end needs a second server on it.
+function start() {
+  const p = spawn(process.execPath, ['server.js'], {
+    cwd: SERVER_DIR,
+    env: { ...process.env, PORT, HOST: '127.0.0.1', GRIM_DB_PATH: DBP, MANIFEST_DIR: os.tmpdir() + '/nova-manifest-' + process.pid, ADMIN_SECRET: 'adminsecret', ADMIN_IPS: '', RELAY_PORT: 0, TURN_SECRET: 'testsecret', DISCORD_BOT_SECRET: 'botsecret', DEBUG_CODES: '1', ROOMS_SNAPSHOT_MS: '200' },
+  });
+  p.stdout.on('data', (d) => (log += d));
+  p.stderr.on('data', (d) => (log += d));
+  return p;
+}
+let srv = start();
 
 async function call(method, p, token, body, headers = {}) {
   const r = await fetch(B + p, {
@@ -33,6 +38,11 @@ async function call(method, p, token, body, headers = {}) {
 async function user(n) {
   const r = await call('POST', '/api/register', null, { email: `${n}@selftest.local`, password: 'pass12345', hwid: 'selftest-' + n });
   assert.equal(r.status, 200, JSON.stringify(r.body));
+  // The relay is for verified mailboxes only.
+  await call('POST', '/api/send-verify-email', r.body.token);
+  let code;
+  for (let i = 0; i < 40 && !code; i++) { code = [...log.matchAll(new RegExp('\\[VERIFY CODE\\] ' + n + '@selftest\\.local → (\\d{6})', 'g'))].pop()?.[1]; if (!code) await sleep(100); }
+  assert.equal((await call('POST', '/api/verify-email', r.body.token, { code })).status, 200);
   assert.equal((await call('POST', '/api/profile', r.body.token, { nickname: 'Nick' + n })).status, 200);
   await call('POST', '/api/presence', r.body.token, { state: 'online' });
   return r.body.token;
@@ -141,29 +151,7 @@ try {
   assert.equal((await call('POST', `/api/rooms/${inv.roomId}/join`, b)).body.room.players, 2);
   assert.equal((await call('POST', '/api/rooms/invite', a, { nickname: 'Nickb' })).status, 409); // already inside
 
-  // packet relay over WebSocket: members of one lobby only, frames addressed by slot
-  const { default: WebSocket } = await import('ws');
-  const relayUrl = (room) => `ws://127.0.0.1:${PORT}/api/rooms/relay?room=${room}`;
-  const open = (token, room) => new Promise((resolve) => {
-    const ws = new WebSocket(relayUrl(room), { headers: token ? { authorization: 'Bearer ' + token } : {} });
-    ws.once('open', () => resolve(ws));
-    ws.once('error', () => resolve(null));
-    ws.once('unexpected-response', () => resolve(null));
-  });
-  assert.equal(await open(c, room2.id), null); // not a member
-  assert.equal(await open(null, room2.id), null); // no token
-  const [wa, wb] = [await open(a, room2.id), await open(b, room2.id)];
-  assert.ok(wa && wb);
-  const slots = (await call('GET', '/api/rooms/me', a)).body.room.slots;
-  const got = new Promise((resolve) => wb.once('message', (d) => resolve(Buffer.from(d))));
-  wa.send(Buffer.from([slots.Nickb, 0x45, 1, 2, 3]));
-  const frame = await got;
-  assert.equal(frame[0], slots.Nicka); // the server stamps the sender's slot
-  assert.deepEqual([...frame.subarray(1)], [0x45, 1, 2, 3]);
-  const closed = new Promise((resolve) => wb.once('close', resolve));
   await call('POST', '/api/rooms/leave', b);
-  await closed; // leaving the lobby ends the relay
-  wa.close();
 
   // error reports: any account sends, only the admin reads
   const rep = await call('POST', '/api/reports', b, { note: 'не запускается', version: '0.1.42', clientLog: 'boom', diagnostics: { net: 'ok' } });
@@ -197,6 +185,21 @@ try {
   assert.equal((await call('POST', '/api/admin/beta', null, { nickname: 'Nickb', enabled: false }, adm)).body.beta, false);
 
   evA.close(); evB.close();
+
+  // A restart keeps open lobbies (kv snapshot; a hard kill here, so the periodic one).
+  const before = (await call('GET', '/api/rooms/me', a)).body.room;
+  assert.ok(before);
+  await sleep(600);
+  const exited = new Promise((r) => srv.once('exit', r));
+  srv.kill();
+  await exited;
+  log = '';
+  srv = start();
+  for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await sleep(200);
+  assert.ok(log.includes('[ROOMS] restored'), 'no restore line');
+  const after = (await call('GET', '/api/rooms/me', a)).body.room;
+  assert.deepEqual(after, before);
+
   console.log('rooms selftest ok');
 } catch (e) {
   console.error(e, '\n--- server log ---\n' + log.slice(-1500));

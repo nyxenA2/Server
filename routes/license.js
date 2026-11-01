@@ -19,7 +19,7 @@ router.post('/license/validate', authLimiter, (req, res) => {
   if (!token) return res.json({ tier: 'free' });
   let decoded;
   try {
-    decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+    decoded = /** @type {NovaJwt} */ (jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }));
   } catch {
     return res.status(400).json({ error: 'invalid or expired token' });
   }

@@ -1,7 +1,6 @@
 'use strict';
-// GGsel shop, key activation, sapphire rentals.
+// Price list, key activation, sapphire rentals. Plans are sold by hand through a Discord ticket.
 const express = require('express');
-const crypto = require('crypto');
 const db = require('../db');
 const { CYCLE_TIME, TIER_RANK, TIER_LIMITS, TIER_PRICES, TIER_PRICE_30D, SAPPHIRE_PACKS } = require('../lib/config');
 const { requireAuth } = require('../lib/auth');
@@ -16,80 +15,6 @@ const REFERRAL_COMMISSION_RATE = 0.55;
 // Referrer's flat sapphire bonus on the referred account's first paid purchase.
 const REFERRAL_BONUS = 65;
 
-// ── GGsel (seller.ggsel.com, Digiseller-style API) ───────────────────────────
-// GGsel unique code -> reward via GGSEL_GOODS in .env, e.g. {"103260470":{"type":"sapphires","cycles":100}};
-// tier cycles are 3-day CYCLE_TIMEs; N units multiply cycles.
-const GGSEL_API = 'https://seller.ggsel.com/api_sellers/api';
-const GGSEL_CODE_RE = /^[A-Za-z0-9]{8,32}$/;
-let ggselToken = null; // { token, exp }
-
-// Every GGsel call here only reads (login, price list, order lookup), so one retry after a timeout or 5xx is safe.
-async function ggselFetch(pathAndQuery, init = {}, attempt = 0) {
-  const where = pathAndQuery.split('?')[0];
-  let r;
-  try {
-    r = await fetch(`${GGSEL_API}${pathAndQuery}`, {
-      ...init,
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', locale: 'ru', ...init.headers },
-      signal: AbortSignal.timeout(8000),
-    });
-  } catch (e) {
-    if (attempt) throw e;
-    return ggselFetch(pathAndQuery, init, 1);
-  }
-  if (r.status === 404) return null;
-  if (r.status >= 500 && !attempt) return ggselFetch(pathAndQuery, init, 1);
-  if (!r.ok) throw new Error(`GGsel ${where} HTTP ${r.status}`);
-  return r.json();
-}
-
-async function ggselAuth() {
-  if (ggselToken && ggselToken.exp - Date.now() > 60 * 60 * 1000) return ggselToken.token;
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const sign = crypto.createHash('sha256').update(process.env.GGSEL_API_KEY + timestamp).digest('hex');
-  const r = await ggselFetch('/apilogin', {
-    method: 'POST',
-    body: JSON.stringify({ seller_id: Number(process.env.GGSEL_SELLER_ID), timestamp, sign }),
-  });
-  if (!r || r.retval !== 0 || !r.token) throw new Error(`GGsel login failed: ${r && (r.desc || r.retval)}`);
-  ggselToken = { token: r.token, exp: Date.parse(r.valid_thru) || Date.now() + 2 * 60 * 60 * 1000 };
-  return ggselToken.token;
-}
-
-// GGsel code to synthetic key, or null if not a listed paid purchase.
-async function ggselKeyFromUniqueCode(code) {
-  if (!process.env.GGSEL_API_KEY || !process.env.GGSEL_SELLER_ID) return null;
-  let goods;
-  try { goods = JSON.parse(process.env.GGSEL_GOODS || '{}'); } catch { throw new Error('GGSEL_GOODS is not valid JSON'); }
-  const token = await ggselAuth();
-  const q = `?token=${encodeURIComponent(token)}`;
-  const uc = await ggselFetch(`/purchases/unique-code/${encodeURIComponent(code)}${q}`);
-  if (!uc || uc.retval !== 0 || !uc.inv) return null;
-  const reward = goods[String(uc.id_goods)];
-  if (!reward) {
-    console.warn(`[GGSEL] Товар ${uc.id_goods} (заказ ${uc.inv}) не описан в GGSEL_GOODS`);
-    return null;
-  }
-  // Refunded orders (invoice_state 5) keep their code.
-  const info = await ggselFetch(`/purchase/info/${uc.inv}${q}`);
-  const state = info && info.content && info.content.invoice_state;
-  if (state !== 3 && state !== 4) {
-    console.warn(`[GGSEL] Заказ ${uc.inv} не оплачен (invoice_state=${state})`);
-    return null;
-  }
-  const qty = Math.max(1, parseInt(uc.cnt_goods, 10) || 1);
-  return {
-    code: `GGSEL:${uc.inv}`,
-    type: reward.type,
-    reward_type: null,
-    tier: reward.tier ? String(reward.tier).toUpperCase() : null,
-    cycles: (reward.cycles || 1) * qty,
-    rub: (reward.rub || 0) * qty, // lot price from GGSEL_GOODS, the base of the referral commission
-    used: false, used_by: [],
-    source: 'ggsel',
-  };
-}
-
 // Everything the launcher shows as a price or quota; it keeps no copy of these.
 const PRICES = {
   tiers: TIER_PRICES,
@@ -98,67 +23,13 @@ const PRICES = {
   referral_rate: REFERRAL_COMMISSION_RATE,
 };
 
-// Public price list for the Plans page: GGSEL_GOODS lots with GGsel's RUB/USD prices.
-const SHOP_TTL = 60 * 60 * 1000;
-const SHOP_RETRY = 2 * 60 * 1000; // after a failed refresh, serve the stale list this long before asking GGsel again
-let shopCache = null; // { at, lots }
-let shopRefresh = null; // one GGsel request at a time, however many visitors arrive
-
-async function loadShopLots() {
-  const goods = JSON.parse(process.env.GGSEL_GOODS || '{}');
-  const token = await ggselAuth();
-  const r = await ggselFetch(`/seller-goods?token=${encodeURIComponent(token)}`, {
-    method: 'POST',
-    body: JSON.stringify({ id_seller: Number(process.env.GGSEL_SELLER_ID), rows: 100, page: 1, currency: 'RUB', lang: 'ru-RU', show_hidden: 0 }),
-  });
-  return ((r && r.rows) || [])
-    .filter(row => goods[String(row.id_goods)])
-    .map(row => ({
-      id: row.id_goods,
-      url: `https://ggsel.net/catalog/product/${row.id_goods}`,
-      price_rub: Number(row.price_rur),
-      price_usd: Number(row.price_usd),
-      ...goods[String(row.id_goods)],
-    }));
-}
-
-// Lot links go through /api/go/:id so the GGsel product ids are not listed in the public JSON.
-router.get('/api/go/:id', async (req, res) => {
-  try {
-    if (!shopCache) {
-      shopRefresh ??= loadShopLots().finally(() => { shopRefresh = null; });
-      shopCache = { at: Date.now(), lots: await shopRefresh };
-    }
-  } catch { /* fall through to 404 */ }
-  const lot = shopCache?.lots.find(l => String(l.id) === req.params.id);
-  if (!lot) return res.status(404).json({ error: 'Not found' });
-  res.redirect(302, lot.url);
+// Public price list for the Plans and Subscription pages. Buying goes through a Discord ticket (see DiscordBot), so there are no lots.
+router.get('/api/shop', (_req, res) => {
+  res.json({ rentals: RENTAL_PRICES, prices: PRICES });
 });
 
-router.get('/api/shop', async (req, res) => {
-  const base = `${req.protocol}://${req.get('host')}`;
-  const reply = (lots) => res.json({
-    lots: lots.map(l => ({ ...l, url: `${base}/api/go/${l.id}` })),
-    rentals: RENTAL_PRICES,
-    prices: PRICES,
-  });
-  if (shopCache && Date.now() - shopCache.at < SHOP_TTL) return reply(shopCache.lots);
-  try {
-    shopRefresh ??= loadShopLots().finally(() => { shopRefresh = null; });
-    shopCache = { at: Date.now(), lots: await shopRefresh };
-    reply(shopCache.lots);
-  } catch (e) {
-    console.error('[SHOP]', e.message);
-    if (shopCache) {
-      shopCache.at = Date.now() - SHOP_TTL + SHOP_RETRY;
-      return reply(shopCache.lots);
-    }
-    res.status(502).json({ error: 'Shop unavailable', rentals: RENTAL_PRICES, prices: PRICES });
-  }
-});
-
-router.post('/api/activate-key', authLimiter, async (req, res) => {
-  let user = requireAuth(req, res, { allowWeb: true });
+router.post('/api/activate-key', authLimiter, (req, res) => {
+  const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   if (user.email_verified !== 1)
     return res.status(403).json({ error: 'Email not verified' });
@@ -168,27 +39,17 @@ router.post('/api/activate-key', authLimiter, async (req, res) => {
   }
   const key_code = String(raw).trim().toUpperCase();
   console.log(`[KEY] Активация: "${key_code.slice(0, 4)}…" для ${user.email}`);
-  let key = db.getKey(key_code);
-  if (!key && GGSEL_CODE_RE.test(String(raw).trim())) {
-    // Maybe a GGsel code: synthetic single-use key named after the order blocks a second redeem.
-    try {
-      key = await ggselKeyFromUniqueCode(String(raw).trim());
-    } catch (e) {
-      console.error('[GGSEL]', e.message);
-      return res.status(502).json({ error: 'GGsel check failed, try again later' });
-    }
-    if (key && db.getKey(key.code)) return res.status(400).json({ error: 'Key is expired or already used by you' });
-  }
+  const key = db.getKey(key_code);
   if (!key) return res.status(400).json({ error: 'Key not found in database' });
   const r = redeemKey(user.email, key);
   if (r.error) return res.status(400).json({ error: r.error });
   res.json({ message: 'Activated', tier: r.saved.tier, sapphires: r.saved.sapphires });
 });
 
-// Sources with real payment; keys carry price in `rub`.
-const PAID_SOURCES = new Set(['ggsel', 'stars', 'crypto', 'skins', 'wallet']);
+// Key sources that carry a real price in `rub` (earn referral commission). Empty until the new payment flow lands.
+const PAID_SOURCES = new Set();
 
-// Apply a key's reward and referral payout in one transaction (activate-key and pay.js webhooks).
+// Apply a key's reward and referral payout in one transaction (activate-key).
 // Returns { saved } or { error }.
 function redeemKey(email, key) {
   // Re-read: saving an older copy would roll back changes.
@@ -261,7 +122,7 @@ function redeemKey(email, key) {
 
 // Plans sell for real money only; kept for a readable error on old launchers.
 router.post('/api/redeem-sapphires', (_req, res) => {
-  res.status(410).json({ error: 'Тарифы теперь покупаются за рубли на GGsel — обнови лаунчер' });
+  res.status(410).json({ error: 'Тарифы покупаются через тикет на Discord-сервере — обнови лаунчер' });
 });
 
 // Sapphire-paid temporary access, independent of tier/quota (games:install skips confirm-activation).

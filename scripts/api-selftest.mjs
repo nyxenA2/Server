@@ -29,7 +29,7 @@ const srv = spawn(process.execPath, ['server.js'], {
   env: {
     ...process.env, ...SECRETS, PORT, HOST: '127.0.0.1', GRIM_DB_PATH: path.join(tmp, 'test.db'), STORAGE_DIR: STORAGE,
     STORAGE_ACCEL_PREFIX: '', RELAY_PORT: '0', DEBUG_CODES: '1', ADMIN_IPS: '',
-    SMTP_USER: '', SMTP_PASS: '', SMTP_HOST: '', GGSEL_API_KEY: '', GGSEL_SELLER_ID: '', GGSEL_GOODS: '',
+    SMTP_USER: '', SMTP_PASS: '', SMTP_HOST: '',
   },
 });
 let log = '';
@@ -148,7 +148,6 @@ try {
     const code = (await codeFrom(/\[VERIFY CODE\] apitest-w@selftest\.local → (\d{6})/g))[1];
     assert.equal((await call('POST', '/api/verify-email', { token: C, body: { code } })).body.success, true); ok('web token verifies its own e-mail');
     assert.equal((await call('GET', '/api/user-status', { token: C })).body.sapphires, 0); ok('referral welcome bonus waits for a PC');
-    assert.equal((await call('POST', '/api/pay/order', { token: C, body: { id: 'nope' } })).status, 404); ok('web token can poll orders');
     assert.notEqual((await call('POST', '/api/activate-key', { token: C, body: { key_code: 'NOPE-NOPE' } })).status, 403); ok('web token can redeem a code');
     const login = (email, hwid) => call('POST', '/api/login', { body: { email, password: 'pass12345', hwid } });
     const L = (await login('apitest-w@selftest.local', 'hw-w')).body.token;
@@ -156,6 +155,13 @@ try {
     assert.equal((await call('GET', '/api/user-status', { token: L })).body.sapphires, 25); ok('welcome bonus paid on the first launcher login');
     await login('apitest-w@selftest.local', 'hw-w');
     assert.equal((await call('GET', '/api/user-status', { token: L })).body.sapphires, 25); ok('bonus paid once');
+    const P = (await wreg('apitest-p@selftest.local', { referral_code: 'apitest' })).body.token;
+    const ipP = { 'x-forwarded-for': '10.9.9.9' };
+    await call('POST', '/api/send-verify-email', { token: P, headers: ipP });
+    await call('POST', '/api/verify-email', { token: P, headers: ipP, body: { code: (await codeFrom(/\[VERIFY CODE\] apitest-p@selftest\.local → (\d{6})/g))[1] } });
+    const burst = await Promise.all(Array.from({ length: 6 }, (_, i) => call('POST', '/api/login', { headers: { 'x-forwarded-for': `10.9.1.${i}` }, body: { email: 'apitest-p@selftest.local', password: 'pass12345', hwid: 'hw-p' } })));
+    const PL = burst.find((r) => r.body.token).body.token;
+    assert.equal((await call('GET', '/api/user-status', { token: PL })).body.sapphires, 25); ok('parallel first logins pay the welcome bonus once');
     const D = (await wreg('apitest-v@selftest.local')).body.token;
     await call('POST', '/api/send-verify-email', { token: D });
     await call('POST', '/api/verify-email', { token: D, body: { code: (await codeFrom(/\[VERIFY CODE\] apitest-v@selftest\.local → (\d{6})/g))[1] } });
@@ -199,6 +205,8 @@ try {
   assert.equal((await call('GET', '/api/game-depots/abc')).status, 400); assert.equal((await call('GET', '/api/game-depots/1')).status, 404); ok('game-depots: bad and unknown appId');
   assert.equal((await call('GET', `/api/game-depots/${exclusiveGames[0].id}`)).status, 401); ok('game-depots: gated sections need a login');
   const free = (await reg('apitest-c@selftest.local', 'pass12345', 'hw-c')).body.token;
+  await call('POST', '/api/send-verify-email', { token: free, headers: { 'x-forwarded-for': '10.6.0.1' } });
+  await call('POST', '/api/verify-email', { token: free, headers: { 'x-forwarded-for': '10.6.0.1' }, body: { code: (await codeFrom(/\[VERIFY CODE\] apitest-c@selftest\.local → (\d{6})/g))[1] } });
   const unique = (await call('GET', '/api/unique-games', { token: free })).body;
   assert.equal(unique.canDownload, false); assert.equal(unique.userTier, 'FREE'); ok('FREE cannot download unique games');
   assert.ok((await call('GET', '/api/unique-games?slim=1', { token: free })).body.games.every((g) => !('depots' in g))); ok('gated lists honour slim');
@@ -211,7 +219,8 @@ try {
   const rent = await call('POST', '/api/rent-game', { token: A, body: { section: 'adult', days: 14, game_id: adultId } });
   assert.equal(rent.body.sapphires, 421); ok('rent a game for 79 sapphires');
   assert.ok((await call('GET', '/api/rentals', { token: A })).body.rentals.some((r) => r.game_id === adultId)); ok('rental is listed');
-  assert.equal((await call('POST', '/api/rent-game', { token: free, body: { section: 'adult', days: 14, game_id: adultId } })).status, 403); ok('rent needs a verified e-mail');
+  const unv = (await reg('apitest-r@selftest.local', 'pass12345', 'hw-r')).body.token;
+  assert.equal((await call('POST', '/api/rent-game', { token: unv, body: { section: 'adult', days: 14, game_id: adultId } })).status, 403); ok('rent needs a verified e-mail');
 
   section('activation quota');
   // Slot is spent by the first .lua download (files.js).
@@ -343,6 +352,13 @@ try {
   assert.equal((await login(secret('4'), { replace_device: devs.devices.find((d) => d.name === 'PC 2').id })).status, 429); ok('one swap per week');
   assert.equal((await call('POST', '/api/devices/remove', { token: T3, body: { id: devs.devices.find((d) => d.name === 'PC 2').id } })).status, 429); ok('removing counts as the swap');
   assert.equal((await call('POST', '/api/register', { body: { email: 'farm@yopmail.com', password: 'pass12345', hwid: 'hw-farm' } })).body.error, 'Disposable email'); ok('throwaway inboxes refused');
+  const regFrom = (ip, email, hwid) => call('POST', '/api/register', { headers: { 'x-forwarded-for': ip }, body: { email, password: 'pass12345', hwid } });
+  assert.equal((await regFrom('10.7.0.1', 'apitest-c+1@selftest.local', 'hw-c1')).body.error, 'User exists'); ok('a +tag alias of a taken mailbox is refused');
+  await regFrom('10.7.0.2', 'dotted.name@gmail.com', 'hw-g1');
+  assert.equal((await regFrom('10.7.0.3', 'dottedname+x@gmail.com', 'hw-g2')).body.error, 'User exists'); ok('gmail dots and +tags count as one mailbox');
+  await regFrom('10.7.0.4', 'apitest-l@selftest.local', 'hw-l');
+  for (let i = 0; i < 40; i++) await call('POST', '/api/login', { headers: { 'x-forwarded-for': `10.8.${i}.1` }, body: { email: 'apitest-l@selftest.local', password: 'wrong-password', hwid: 'hw-l' } });
+  assert.equal((await call('POST', '/api/login', { headers: { 'x-forwarded-for': '10.8.99.1' }, body: { email: 'apitest-l@selftest.local', password: 'pass12345', hwid: 'hw-l' } })).status, 429); ok('guessing one account from many IPs locks it');
   // One active launcher: a second device's event stream takes over.
   const sse = async (token) => {
     const ctl = new AbortController();
@@ -401,6 +417,8 @@ try {
   assert.equal((await call('GET', `/storage/lua/${appId}.lua`)).status, 401); ok('no token, no file');
   assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { 'x-hwid': 'hw-c' } })).text, 'addappid(1)'); ok('bearer + device serves the file');
   assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { 'x-hwid': 'other' } })).status, 403); ok('wrong device refused');
+  const un = (await reg('apitest-u@selftest.local', 'pass12345', 'hw-u')).body.token;
+  assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: un, headers: { 'x-hwid': 'hw-u' } })).status, 403); ok('an unverified account gets no activation');
   assert.equal((await call('GET', `/storage/secret.txt`)).status, 401); ok('everything else under storage needs a login');
   const dev = { 'x-hwid': 'hw-c' };
   const escaped = await call('GET', `/storage/..%2f..%2fserver.js`, { token: free, headers: dev });

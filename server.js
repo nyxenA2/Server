@@ -2,7 +2,7 @@
 require('dotenv').config({ path: __dirname + '/.env' });
 const path = require('path');
 const express = require('express');
-const helmet = require('helmet');
+const helmet = require('helmet').default; // .default: same function, and what its CJS types export
 const cors = require('cors');
 const db = require('./db');
 db.init();
@@ -33,11 +33,7 @@ app.use((err, req, res, next) => {
   if (err && err.message === 'Not allowed by CORS') return res.status(403).json({ error: 'Forbidden' });
   next(err);
 });
-app.use(express.json({
-  limit: '1mb',
-  // Raw body for Crypto Pay signature.
-  verify: (req, _res, buf) => { if (req.url.startsWith('/api/pay/')) req.rawBody = buf; },
-}));
+app.use(express.json({ limit: '1mb' }));
 // Express 5 leaves req.body undefined; handlers expect {}.
 app.use((req, _res, next) => { req.body ??= {}; next(); });
 
@@ -49,7 +45,6 @@ setInterval(() => { db.pruneExpiredDownloadTokens(); db.pruneLoginFails(); }, 5 
 app.use(require('./routes/auth'));
 app.use(require('./routes/referrals'));
 app.use(require('./routes/shop'));
-app.use(require('./routes/pay'));
 app.use(require('./routes/account'));
 app.use(require('./routes/admin'));
 app.use(require('./routes/discord'));
@@ -76,7 +71,7 @@ const rooms = require('./rooms')(app, {
   gameNetwork: (id) => catalog.GAME_NETWORK.get(String(id)) ?? null,
 });
 
-// Health: db, build version, open lobbies (memory-only).
+// Health: db, build version, open lobbies.
 let deployInfo = {};
 try { deployInfo = JSON.parse(require('fs').readFileSync(path.join(__dirname, 'deploy-version.json'), 'utf8')); } catch { /* not deployed by deploy.mjs */ }
 app.get('/api/health', (req, res) => {
@@ -85,7 +80,7 @@ app.get('/api/health', (req, res) => {
     // nginx always sets X-Real-IP; only a direct loopback call (deploy.mjs, pm2) gets build and lobby details.
     const local = !req.headers['x-real-ip'] && !req.headers['x-forwarded-for'];
     res.json(local
-      ? { ok: true, ...deployInfo, rooms: rooms.count(), online: friends.onlineCount() }
+      ? { ok: true, ...deployInfo, rooms: rooms.count(), roomsPersist: true, online: friends.onlineCount() }
       : { ok: true, online: friends.onlineCount() });
   } catch (e) {
     console.error('[HEALTH]', e.message);
@@ -109,9 +104,12 @@ process.on('uncaughtException', (err) => {
 });
 process.on('unhandledRejection', (err) => console.error('[ERROR] Unhandled:', err));
 
-const server = app.listen(PORT, HOST, () => {
-  console.log(`[GRIM] Сервер запущен на ${HOST}:${PORT} | Пользователей: ${db.getAllUsers().length}`);
-  require('./routes/pay').startPayments();
+// pm2 restart sends SIGINT: exit through process.exit so the lobby snapshot is written.
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));
+process.on('exit', () => {
+  try { rooms.saveRooms(); } catch (e) { console.error('[ROOMS] snapshot failed:', e.message); }
 });
-// Lobby relay WebSocket (rooms.js).
-rooms.attachRelay(server);
+
+app.listen(PORT, HOST, () => {
+  console.log(`[GRIM] Сервер запущен на ${HOST}:${PORT} | Пользователей: ${db.getAllUsers().length}`);
+});

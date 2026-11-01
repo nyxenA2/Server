@@ -83,6 +83,8 @@ function rewriteOnlineUrlForExclusive(req, isOnline, appId) {
 function chargeActivation(user, appId) {
   const id = String(appId);
   if (hasRental(user, id) || db.hasUserActivation(user.email, id)) return null;
+  // Unverified accounts are free to make in bulk; each would otherwise get its own quota.
+  if (user.email_verified !== 1) return { error: 'Email not verified' };
   const u = refreshUserStatus({ ...db.getUserByEmail(user.email) ?? user });
   const limit = (TIER_LIMITS[String(u.tier).toUpperCase()] ?? 1) + (u.extra_activations || 0);
   if (u.activations_this_cycle >= limit) {

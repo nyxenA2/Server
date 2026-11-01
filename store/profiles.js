@@ -14,6 +14,15 @@ module.exports = (db, { avatarHash }) => {
       avatar = excluded.avatar, avatar_hash = excluded.avatar_hash, banner = excluded.banner, accent = excluded.accent, updated_at = excluded.updated_at
   `);
 
+  // Name-only lookups (friends, rooms): getProfile reads the avatar and banner (up to 200 KB each) too.
+  const stmtNickname = db.prepare('SELECT nickname FROM profiles WHERE email = ?');
+  const stmtCard = db.prepare(`
+    SELECT u.public_id, p.nickname, p.avatar_hash FROM users u LEFT JOIN profiles p ON p.email = u.email WHERE u.email = ?
+  `);
+  function getNickname(email) { return stmtNickname.get(email)?.nickname ?? null; }
+  /** { public_id, nickname, avatar_hash } in one query. */
+  function getCard(email) { return stmtCard.get(email) ?? { public_id: null, nickname: null, avatar_hash: null }; }
+
   const EMPTY_PROFILE = { nickname: null, avatar: null, banner: null, accent: null };
   function getProfile(email) { return stmtGetProfile.get(email) ?? { ...EMPTY_PROFILE }; }
   function isNicknameTaken(nickname, exceptEmail) {
@@ -45,6 +54,6 @@ module.exports = (db, { avatarHash }) => {
   function savePayoutSettings(email, s) { stmtUpsertPayoutSettings.run({ email, ...s, updated_at: Date.now() }); return getPayoutSettings(email); }
 
   return {
-    getProfile, saveProfile, isNicknameTaken, getAvatarByHash, getAvatarHash, getPayoutSettings, savePayoutSettings,
+    getProfile, getNickname, getCard, saveProfile, isNicknameTaken, getAvatarByHash, getAvatarHash, getPayoutSettings, savePayoutSettings,
   };
 };

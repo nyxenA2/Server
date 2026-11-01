@@ -6,7 +6,7 @@ const jwt = require('jsonwebtoken');
 const db = require('../db');
 const { loginLocked, noteLoginFail, clearLoginFail, noteCodeFail, clearCodeFail } = db;
 const { JWT_SECRET, DEBUG_CODES } = require('../lib/config');
-const { tooLong, EMAIL_RE, isDisposableEmail } = require('../lib/util');
+const { tooLong, EMAIL_RE, isDisposableEmail, canonEmail } = require('../lib/util');
 const {
   safeEqual, normEmail, requireAuth, freeHwidForClaim,
   MAX_DEVICES, DEVICE_SECRET_RE, deviceIdOf, deviceName, devicesView, deviceSwapAvailableAt,
@@ -61,7 +61,9 @@ function signupFields(req, res, hwid) {
   if (!EMAIL_RE.test(email)) { res.status(400).json({ error: 'Invalid email address' }); return null; }
   if (isDisposableEmail(email)) { res.status(400).json({ error: 'Disposable email' }); return null; }
   if (typeof password !== 'string' || password.length < 8) { res.status(400).json({ error: 'Password too short (min 8)' }); return null; }
-  if (db.getUserByEmail(email)) { res.status(400).json({ error: 'User exists' }); return null; }
+  // shortcut: linear scan of the user cache per sign-up, fine below ~100k accounts; add a canonical-email Map after that.
+  const canon = canonEmail(email);
+  if (db.getUserByEmail(email) || db.getAllUsers().some((u) => canonEmail(u.email) === canon)) { res.status(400).json({ error: 'User exists' }); return null; }
   let referral = null;
   if (referral_code?.trim()) {
     referral = referral_code.trim().toUpperCase();
@@ -118,13 +120,16 @@ router.post('/api/web-register', authLimiter, async (req, res) => {
 // Shared password auth for /api/login and /api/web-login: lockout, bcrypt, login_fails per email+IP.
 async function authenticateByEmail(email, password, ip) {
   const failKey = `${email}|${ip}`;
-  if (email && loginLocked(failKey)) return { error: 'locked' };
+  // Second counter per e-mail across all IPs: rotating addresses (IPv6) must not give unlimited guesses at one account.
+  const anyKey = `${email}|*`;
+  if (email && (loginLocked(failKey) || loginLocked(anyKey))) return { error: 'locked' };
   const user = db.getUserByEmail(email);
   if (!user || !(await bcrypt.compare(password, user.password))) {
-    if (email) noteLoginFail(failKey);
+    if (email) { noteLoginFail(failKey); noteLoginFail(anyKey, 40); }
     return { error: 'invalid' };
   }
   clearLoginFail(failKey);
+  clearLoginFail(anyKey);
   return { user };
 }
 
@@ -138,6 +143,8 @@ router.post('/api/login', authLimiter, async (req, res) => {
   if (auth.error === 'invalid') return res.status(400).json({ error: 'Wrong data' });
   const dev = deviceClaims(req, res, auth.user.email);
   if (!dev) return;
+  // Judged from the live user, after the last await: parallel logins all hold the same stale copy from before bcrypt, and only the first may pay.
+  const firstPcLogin = webOnly(db.getUserByEmail(auth.user.email));
   if (!dev.did && auth.user.hwid !== hwid) {
     // Unverified or admin-unbound hardware: follow the user.
     const unbound = auth.user.email_verified !== 1 || String(auth.user.hwid).startsWith('unbound:');
@@ -149,9 +156,10 @@ router.post('/api/login', authLimiter, async (req, res) => {
   }
   // First launcher login of a website account: mark it as having a PC (device logins keep the old hwid)
   // and pay the referral welcome bonus /api/verify-email held back.
-  if (webOnly(auth.user)) {
+  if (firstPcLogin) {
     if (webOnly(db.getUserByEmail(auth.user.email))) db.rebindHwid(auth.user.email, `unbound:${auth.user.email}`);
-    if (auth.user.email_verified === 1 && auth.user.referred_by) db.addSapphires(auth.user.email, 25);
+    const u = db.getUserByEmail(auth.user.email);
+    if (u.email_verified === 1 && u.referred_by) db.addSapphires(u.email, 25);
   }
   db.noteAccountIp(auth.user.email, req.ip);
   const token = jwt.sign({ email, ...(dev.did ? { did: dev.did } : { hwid }), tv: auth.user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });

@@ -1,0 +1,20 @@
+{
+  // Type-checks the plain-JS server (no build step: Node still runs the .js files).
+  // `npm run typecheck`; deploy.mjs runs it with the selftests.
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "target": "es2023",
+    "lib": ["es2023"],
+    "types": ["node"],
+    "skipLibCheck": true,
+    "strict": false,
+    "noImplicitAny": false,
+    "resolveJsonModule": true
+  },
+  "include": ["*.js", "lib/**/*.js", "routes/**/*.js", "store/**/*.js", "types/**/*.ts", "contract/**/*.ts"],
+  "exclude": ["node_modules", "backups", "storage"]
+}

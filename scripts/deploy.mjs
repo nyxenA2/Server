@@ -1,6 +1,8 @@
 // One-command deploy to the VPS. The VPS owns the catalog (never uploaded); its state is written to catalog.snapshot.json after a server deploy.
 //   node scripts/deploy.mjs [--bot] [--site] [--no-server] [--dry] [--skip-tests] [--dirty] [--yes]
-import { execFileSync, execSync } from 'node:child_process';
+import { execFile, execFileSync, execSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { promisify } from 'node:util';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +18,7 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOT_ROOT = path.join(ROOT, '..', 'DiscordBot');
 const SITE_ROOT = path.join(ROOT, '..', 'NovaWebsite');
 const VERSION_FILE = 'deploy-version.json'; // gitignored, written per deploy
-const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'store', 'package.json', 'package-lock.json', 'mods.js', 'scripts/catalog-cli.mjs', 'scripts/lib/gameZip.mjs', 'scripts/ggsel-lib.js', 'scripts/ggsel-lots.js', VERSION_FILE];
+const CODE = ['server.js', 'db.js', 'schema.js', 'migrations.js', 'friends.js', 'rooms.js', 'lib', 'routes', 'store', 'package.json', 'package-lock.json', 'mods.js', 'scripts/catalog-cli.mjs', 'scripts/lib/gameZip.mjs', VERSION_FILE];
 const BOT_CODE = ['index.js', 'deploy-commands.js', 'package.json', 'package-lock.json', 'knowledge.md', 'commands', 'lib'];
 // Repo-owned folders: files missing from the new tarball are deleted.
 const SERVER_OWNED = ['lib', 'routes', 'store'];
@@ -28,6 +30,7 @@ const doBot = args.has('--bot');
 const doSite = args.has('--site');
 const dry = args.has('--dry');
 
+const execFileP = promisify(execFile);
 const ts = new Date().toISOString().replace(/\D/g, '').slice(0, 12);
 const tag = `nova-deploy-${ts}`;
 const remoteTmp = `/tmp/${tag}`;
@@ -77,21 +80,35 @@ try {
 
   if (!args.has('--skip-tests')) {
     if (doServer) {
-      for (const t of ['api-selftest.mjs', 'friends-selftest.mjs', 'rooms-selftest.mjs', 'schema-selftest.mjs', 'mirror-check.mjs']) {
-        console.log(`· test ${t}`);
-        try {
-          execFileSync('node', [path.join('scripts', t)], { cwd: ROOT, stdio: 'pipe', timeout: 180_000 });
-        } catch (e) {
-          console.log(String(e.stdout ?? '').split('\n').slice(-15).join('\n'));
-          console.error(String(e.stderr ?? '').split('\n').slice(-10).join('\n'));
-          throw new Error(`${t} failed — nothing was deployed (--skip-tests to override)`);
-        }
-      }
+      // In parallel: each test has its own port and throwaway DB. Throwaway secrets, so a machine without Server/.env can run them.
+      const secret = () => randomBytes(32).toString('hex');
+      const env = { ...process.env, JWT_SECRET: secret(), ADMIN_SECRET: secret(), DISCORD_BOT_SECRET: secret(), BOT_ADMIN_SECRET: secret(), TURN_SECRET: secret() };
+      // name -> node arguments; the typecheck and the contract-copies check need no secrets but get them too.
+      const tests = {
+        'api-selftest.mjs': [path.join('scripts', 'api-selftest.mjs')],
+        'friends-selftest.mjs': [path.join('scripts', 'friends-selftest.mjs')],
+        'rooms-selftest.mjs': [path.join('scripts', 'rooms-selftest.mjs')],
+        'schema-selftest.mjs': [path.join('scripts', 'schema-selftest.mjs')],
+        'mirror-check.mjs': [path.join('scripts', 'mirror-check.mjs')],
+        'typecheck': [path.join('node_modules', 'typescript', 'bin', 'tsc'), '-p', '.'],
+        'contract copies': [path.join('scripts', 'sync-contract.mjs'), '--check'],
+      };
+      console.log(`· tests (parallel): ${Object.keys(tests).join(', ')}`);
+      const results = await Promise.allSettled(Object.values(tests).map((args) =>
+        execFileP(process.execPath, args, { cwd: ROOT, env, timeout: 180_000, maxBuffer: 16 << 20 })));
+      results.forEach((r, i) => {
+        if (r.status === 'fulfilled') return;
+        console.log(String(r.reason.stdout ?? '').split('\n').slice(-15).join('\n'));
+        console.error(String(r.reason.stderr ?? '').split('\n').slice(-10).join('\n'));
+        throw new Error(`${Object.keys(tests)[i]} failed — nothing was deployed (--skip-tests to override)`);
+      });
     }
     if (doBot) {
       console.log('· bot: node --check');
       const files = execFileSync('git', ['-C', BOT_ROOT, 'ls-files', '*.js'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
       for (const f of files) execFileSync('node', ['--check', path.join(BOT_ROOT, f)], { stdio: 'inherit' });
+      console.log('· bot: typecheck');
+      execFileSync(process.execPath, [path.join('node_modules', 'typescript', 'bin', 'tsc'), '-p', '.'], { cwd: BOT_ROOT, stdio: 'inherit' });
     }
   }
 
@@ -105,11 +122,14 @@ try {
     }
   }
   if (doBot) uploads.push(pack(BOT_ROOT, BOT_CODE, 'bot'));
-  if (doSite) {
+  // The site is built from the live API (next build), so with the server it waits until the new server is up (phase 2 below).
+  const buildSite = () => {
     rmSync(path.join(SITE_ROOT, 'out'), { recursive: true, force: true });
     execSync('npm run build', { cwd: SITE_ROOT, stdio: 'inherit' });
-    uploads.push(pack(path.join(SITE_ROOT, 'out'), ['.'], 'site'));
-  }
+    return pack(path.join(SITE_ROOT, 'out'), ['.'], 'site');
+  };
+  const siteAfterServer = doSite && doServer;
+  if (doSite && !siteAfterServer) uploads.push(buildSite());
   if (!uploads.length) throw new Error('nothing to deploy');
 
   // ── 2. VPS pre-check ───────────────────────────────────────────────────────
@@ -119,7 +139,8 @@ try {
     try { live = JSON.parse(ssh(`curl -s -m 5 ${HEALTH}`)); } catch { /* old build without /api/health, or it is down */ }
     if (live) {
       console.log(`live: commit ${live.commit ?? '?'}${live.dirty ? ' (dirty)' : ''}, ${live.online ?? '?'} online, ${live.rooms ?? '?'} lobbies open`);
-      if (live.rooms > 0 && !(await confirm(`${live.rooms} lobbies are open — the restart closes them. Deploy now?`))) {
+      // roomsPersist: the live build snapshots lobbies on exit, so the restart keeps them.
+      if (live.rooms > 0 && !live.roomsPersist && !(await confirm(`${live.rooms} lobbies are open — the restart closes them. Deploy now?`))) {
         throw new Error('cancelled: lobbies open (wait, or pass --yes)');
       }
     }
@@ -160,13 +181,12 @@ try {
   // Static export, swapped in with --delete for pages. _next/static is kept: browsers holding a cached page of the
   // previous build still load its hashed CSS/JS (deleting them left the site unstyled after the 2026-10-10 deploy).
   // Chunks older than 14 days are dropped.
-  if (doSite) {
-    steps.push(
-      `mkdir site && tar xzf ${tag}-site.tgz -C site --no-same-owner && chmod -R a+rX site`,
-      `rsync -a --delete --exclude /_next/static/ site/ ${SITE_DIR}/ && rsync -a site/_next/static/ ${SITE_DIR}/_next/static/ && echo "site updated"`,
-      `find ${SITE_DIR}/_next/static -type f -mtime +14 -delete`,
-    );
-  }
+  const siteSteps = [
+    `mkdir site && tar xzf ${tag}-site.tgz -C site --no-same-owner && chmod -R a+rX site`,
+    `rsync -a --delete --exclude /_next/static/ site/ ${SITE_DIR}/ && rsync -a site/_next/static/ ${SITE_DIR}/_next/static/ && echo "site updated"`,
+    `find ${SITE_DIR}/_next/static -type f -mtime +14 -delete`,
+  ];
+  if (doSite && !siteAfterServer) steps.push(...siteSteps);
 
   // ── 4. Health, rollback ────────────────────────────────────────────────────
   if (doServer) {
@@ -191,6 +211,7 @@ try {
     }
     console.log(`version: ${JSON.stringify(version)}`);
     console.log(steps.join('\n'));
+    if (siteAfterServer) console.log('\n# phase 2, after the server is healthy: build the site, then\n' + siteSteps.join('\n'));
   } else {
     scp([...uploads, `${HOST}:/tmp/`]);
     try {
@@ -198,6 +219,11 @@ try {
     } catch (e) {
       console.log(e.stdout ?? '');
       throw new Error(String(e.stdout ?? '').includes('ROLLED BACK') ? 'deploy failed health checks and was rolled back (see above)' : e.message);
+    }
+    if (siteAfterServer) {
+      // Phase 2: the server above is healthy (else we threw), so the build reads the new API.
+      scp([buildSite(), `${HOST}:/tmp/`]);
+      console.log(ssh(['set -e', `mkdir -p ${remoteTmp} && mv /tmp/${tag}-site.tgz ${remoteTmp}/ && cd ${remoteTmp}`, ...siteSteps, `cd / && rm -rf ${remoteTmp}`].join('\n')));
     }
     if (doServer) {
       // The VPS catalog, as one game per line, next to the code.

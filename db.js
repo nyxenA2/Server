@@ -21,33 +21,29 @@ const { deleteFriendDataTx, ...friends } = social;
 
 const userCache = new Map();
 const hwidIndex = new Map();
+const refIndex = new Map(); // referral_code -> email
+const contactIndex = new Map(); // lowercased contact_email -> email
 
-function _rowToUser(row) {
-  return {
-    email:                  row.email,
-    password:               row.password,
-    hwid:                   row.hwid,
-    tier:                   row.tier,
-    last_cycle_start:       row.last_cycle_start,
-    activations_this_cycle: row.activations_this_cycle,
-    extra_activations:      row.extra_activations,
-    exp_date:               row.exp_date ?? null,
-    referral_code:          row.referral_code ?? null,
-    referred_by:            row.referred_by ?? null,
-    secret_word_hash:       row.secret_word_hash ?? null,
-    email_verified:         row.email_verified ?? 0,
-    verify_code:            row.verify_code ?? null,
-    verify_code_exp:        row.verify_code_exp ?? null,
-    reset_code:             row.reset_code ?? null,
-    reset_code_exp:         row.reset_code_exp ?? null,
-    contact_email:          row.contact_email ?? null,
-    pending_email:          row.pending_email ?? null,
-    token_version:          row.token_version ?? 0,
-    sapphires:              row.sapphires ?? 0,
-    login_streak:           row.login_streak ?? 0,
-    last_login_ymd:         row.last_login_ymd ?? null,
-    is_promoter:            row.is_promoter ?? 0,
-  };
+// The users columns and their defaults (undefined = required). Adding a column: here and in schema.js.
+const USER_COLS = {
+  email: undefined, password: undefined, hwid: undefined, tier: undefined,
+  last_cycle_start: undefined, activations_this_cycle: undefined, extra_activations: undefined,
+  exp_date: null, referral_code: null, referred_by: null, secret_word_hash: null,
+  email_verified: 0, verify_code: null, verify_code_exp: null, reset_code: null, reset_code_exp: null,
+  contact_email: null, pending_email: null, token_version: 0, sapphires: 0, login_streak: 0, last_login_ymd: null, is_promoter: 0,
+};
+const USER_KEYS = Object.keys(USER_COLS);
+const withDefaults = (src) => Object.fromEntries(USER_KEYS.map((k) => [k, src[k] ?? USER_COLS[k]]));
+const _rowToUser = withDefaults;
+
+// Keep the lookup maps in step with the cache; `old` is the previous copy of the same user.
+function _reindex(u, old) {
+  if (old?.referral_code && old.referral_code !== u.referral_code) refIndex.delete(old.referral_code);
+  if (u.referral_code) refIndex.set(u.referral_code, u.email);
+  const oc = old?.contact_email?.toLowerCase();
+  const nc = u.contact_email?.toLowerCase();
+  if (oc && oc !== nc) contactIndex.delete(oc);
+  if (nc) contactIndex.set(nc, u.email);
 }
 
 function _loadCache() {
@@ -56,44 +52,15 @@ function _loadCache() {
     const u = _rowToUser(row);
     userCache.set(u.email, u);
     hwidIndex.set(u.hwid, u.email);
+    _reindex(u);
   }
   console.log(`[DB] Загружено ${userCache.size} пользователей в кэш`);
 }
 
 const stmtUpsertUser = db.prepare(`
-  INSERT INTO users
-    (email, password, hwid, tier, last_cycle_start, activations_this_cycle,
-     extra_activations, exp_date, referral_code, referred_by, secret_word_hash,
-     email_verified, verify_code, verify_code_exp, reset_code, reset_code_exp,
-     contact_email, pending_email, token_version, sapphires, login_streak, last_login_ymd, is_promoter)
-  VALUES
-    (@email, @password, @hwid, @tier, @last_cycle_start, @activations_this_cycle,
-     @extra_activations, @exp_date, @referral_code, @referred_by, @secret_word_hash,
-     @email_verified, @verify_code, @verify_code_exp, @reset_code, @reset_code_exp,
-     @contact_email, @pending_email, @token_version, @sapphires, @login_streak, @last_login_ymd, @is_promoter)
-  ON CONFLICT(email) DO UPDATE SET
-    password               = excluded.password,
-    hwid                   = excluded.hwid,
-    tier                   = excluded.tier,
-    last_cycle_start       = excluded.last_cycle_start,
-    activations_this_cycle = excluded.activations_this_cycle,
-    extra_activations      = excluded.extra_activations,
-    exp_date               = excluded.exp_date,
-    referral_code          = excluded.referral_code,
-    referred_by            = excluded.referred_by,
-    secret_word_hash       = excluded.secret_word_hash,
-    email_verified         = excluded.email_verified,
-    verify_code            = excluded.verify_code,
-    verify_code_exp        = excluded.verify_code_exp,
-    reset_code             = excluded.reset_code,
-    reset_code_exp         = excluded.reset_code_exp,
-    contact_email          = excluded.contact_email,
-    pending_email          = excluded.pending_email,
-    token_version          = excluded.token_version,
-    sapphires              = excluded.sapphires,
-    login_streak           = excluded.login_streak,
-    last_login_ymd         = excluded.last_login_ymd,
-    is_promoter            = excluded.is_promoter
+  INSERT INTO users (${USER_KEYS.join(', ')})
+  VALUES (${USER_KEYS.map((k) => '@' + k).join(', ')})
+  ON CONFLICT(email) DO UPDATE SET ${USER_KEYS.filter((k) => k !== 'email').map((k) => `${k} = excluded.${k}`).join(', ')}
 `);
 
 const stmtGetKey     = db.prepare('SELECT * FROM keys WHERE code = ?');
@@ -113,20 +80,13 @@ const stmtUpsertKey  = db.prepare(`
 
 function getUserByEmail(email)       { return userCache.get(email) ?? null; }
 function getEmailByHwid(hwid)        { const e = hwidIndex.get(hwid); return e ? getUserByEmail(e) : null; }
-function getUserByReferralCode(code) { for (const u of userCache.values()) if (u.referral_code === code) return u; return null; }
+function getUserByReferralCode(code) { return getUserByEmail(refIndex.get(code)); }
 // Deleted code stays taken while referred_by uses it.
 function isReferralCodeTaken(code)   { return getUserByReferralCode(code) !== null || countReferralUsers(code) > 0; }
 
 function getUserByAnyEmail(email) {
   const lower = String(email).trim().toLowerCase();
-
-  const direct = userCache.get(lower) ?? userCache.get(email);
-  if (direct) return direct;
-
-  for (const u of userCache.values()) {
-    if (u.contact_email && u.contact_email.toLowerCase() === lower) return u;
-  }
-  return null;
+  return userCache.get(lower) ?? userCache.get(email) ?? getUserByEmail(contactIndex.get(lower));
 }
 
 // Account-chip fields; changes push a `status` SSE hint.
@@ -140,33 +100,10 @@ function saveUser(userObj) {
   // Skip the save when nothing changed.
   if (userCache.has(merged.email) && Object.keys(merged).every((k) => merged[k] === existing[k])) return existing;
   // DB first: a failed write leaves the cache untouched.
-  stmtUpsertUser.run({
-    email:                  merged.email,
-    password:               merged.password,
-    hwid:                   merged.hwid,
-    tier:                   merged.tier,
-    last_cycle_start:       merged.last_cycle_start,
-    activations_this_cycle: merged.activations_this_cycle,
-    extra_activations:      merged.extra_activations,
-    exp_date:               merged.exp_date ?? null,
-    referral_code:          merged.referral_code ?? null,
-    referred_by:            merged.referred_by ?? null,
-    secret_word_hash:       merged.secret_word_hash ?? null,
-    email_verified:         merged.email_verified ?? 0,
-    verify_code:            merged.verify_code ?? null,
-    verify_code_exp:        merged.verify_code_exp ?? null,
-    reset_code:             merged.reset_code ?? null,
-    reset_code_exp:         merged.reset_code_exp ?? null,
-    contact_email:          merged.contact_email ?? null,
-    pending_email:          merged.pending_email ?? null,
-    token_version:          merged.token_version ?? 0,
-    sapphires:              merged.sapphires ?? 0,
-    login_streak:           merged.login_streak ?? 0,
-    last_login_ymd:         merged.last_login_ymd ?? null,
-    is_promoter:            merged.is_promoter ?? 0,
-  });
+  stmtUpsertUser.run(withDefaults(merged));
   userCache.set(merged.email, merged);
   hwidIndex.set(merged.hwid, merged.email);
+  _reindex(merged, existing);
   if (onStatusChange && STATUS_FIELDS.some((k) => merged[k] !== existing[k])) {
     try { onStatusChange(merged.email); } catch {}
   }
@@ -176,7 +113,12 @@ function saveUser(userObj) {
 // Restore cache from DB after rollback.
 function reloadUser(email) {
   const row = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-  if (row) userCache.set(email, _rowToUser(row));
+  if (row) {
+    const old = userCache.get(email);
+    const u = _rowToUser(row);
+    userCache.set(email, u);
+    _reindex(u, old);
+  }
 }
 // Transaction saving a user; cache rolls back with it.
 const userTx = (fn) => {
@@ -229,17 +171,19 @@ function addSapphires(email, amount) {
   return saveUser({ ...user, sapphires: (user.sapphires || 0) + amount });
 }
 
-// Daily streak 1..7 sapphires, then resets; once per UTC day (last_login_ymd).
+// Daily streak 1..7 sapphires, then resets; once per Moscow day (last_login_ymd), the players' midnight.
+const MSK_YMD = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow' }); // built once: toLocaleDateString makes one per call
+const ymd = (ms) => MSK_YMD.format(ms);
 function claimDailyLogin(email) {
   const user = userCache.get(email);
   if (!user) return null;
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = ymd(Date.now());
   if (user.last_login_ymd === today) {
     return { awarded: 0, streak: user.login_streak || 0, sapphires: user.sapphires || 0, alreadyClaimed: true };
   }
 
-  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const yesterday = ymd(Date.now() - 86400000);
   const consecutive = user.last_login_ymd === yesterday;
   const streak = consecutive ? (user.login_streak || 0) + 1 : 1;
   const awarded = streak;
@@ -253,7 +197,7 @@ function claimDailyLogin(email) {
   return { awarded, streak, sapphires: updated.sapphires, alreadyClaimed: false };
 }
 
-const stmtCountReferred = db.prepare('SELECT COUNT(*) AS n FROM users WHERE referred_by = ?');
+const stmtCountReferred = /** @type {Stmt<[string], { n: number }>} */ (db.prepare('SELECT COUNT(*) AS n FROM users WHERE referred_by = ?'));
 function countReferralUsers(referralCode) {
   return referralCode ? stmtCountReferred.get(referralCode).n : 0;
 }
@@ -263,7 +207,7 @@ function getAllUsers() { return Array.from(userCache.values()); }
 // Hard-delete by email, return rows for backup. referral_payouts stays (payout ledger).
 const deleteUserTx = db.transaction((email) => {
   const backup = {
-    user:          db.prepare('SELECT * FROM users WHERE email = ?').get(email),
+    user:          /** @type {Stmt<[string], UserRow>} */ (db.prepare('SELECT * FROM users WHERE email = ?')).get(email),
     profile:       db.prepare('SELECT * FROM profiles WHERE email = ?').get(email) ?? null,
     rentals:       db.prepare('SELECT * FROM game_rentals WHERE email = ?').all(email),
     discord_links: db.prepare('SELECT * FROM discord_links WHERE email = ?').all(email),
@@ -281,8 +225,11 @@ function deleteUser(email) {
   const backup = deleteUserTx(email);
   if (!backup) return null;
   deleteFriendDataTx(email);
+  const gone = userCache.get(email);
   userCache.delete(email);
   hwidIndex.delete(backup.user.hwid);
+  if (gone?.referral_code) refIndex.delete(gone.referral_code);
+  if (gone?.contact_email) contactIndex.delete(gone.contact_email.toLowerCase());
   return backup;
 }
 
@@ -295,7 +242,7 @@ function resetAllActivationCycles() {
 }
 
 // Referral history: invited accounts and verified status.
-const stmtReferred = db.prepare('SELECT email, email_verified FROM users WHERE referred_by = ?');
+const stmtReferred = /** @type {Stmt<[string], { email: string, email_verified: number }>} */ (db.prepare('SELECT email, email_verified FROM users WHERE referred_by = ?'));
 function getReferredUsers(referralCode) {
   return referralCode ? stmtReferred.all(referralCode).map((u) => ({ email: u.email, email_verified: u.email_verified === 1 })) : [];
 }
@@ -336,56 +283,62 @@ function getAllKeys() {
 
 function init() { _loadCache(); }
 
+// Prepared once: better-sqlite3 has no statement cache, a prepare per call re-parses the SQL.
+const stmtRecordGameActivation = db.prepare(`
+  INSERT INTO game_activations (game_id, game_name, count) VALUES (?, ?, 1)
+  ON CONFLICT(game_id) DO UPDATE SET count = count + 1, game_name = excluded.game_name
+`);
+const stmtRecordUserActivation = db.prepare(`
+  INSERT INTO user_activations (email, game_id, game_name, activated_at) VALUES (?, ?, ?, ?)
+  ON CONFLICT(email, game_id) DO UPDATE SET game_name = excluded.game_name, activated_at = excluded.activated_at
+`);
+const stmtUserActivationIds = /** @type {Stmt<[string], { game_id: string }>} */ (db.prepare('SELECT game_id FROM user_activations WHERE email = ?'));
+const stmtDeleteUserActivation = db.prepare('DELETE FROM user_activations WHERE email = ? AND game_id = ?');
+const stmtUserActivations = /** @type {Stmt<[string, number], ActivationRow>} */ (db.prepare('SELECT game_id, game_name, activated_at FROM user_activations WHERE email = ? ORDER BY activated_at DESC LIMIT ?'));
+const stmtTopGames = /** @type {Stmt<[number], TopGameRow>} */ (db.prepare('SELECT game_id, game_name, count FROM game_activations ORDER BY count DESC LIMIT ?'));
+
 function recordGameActivation(gameId, gameName) {
-  db.prepare(`
-    INSERT INTO game_activations (game_id, game_name, count) VALUES (?, ?, 1)
-    ON CONFLICT(game_id) DO UPDATE SET count = count + 1, game_name = excluded.game_name
-  `).run(String(gameId), String(gameName));
+  stmtRecordGameActivation.run(String(gameId), String(gameName));
 }
 
 function recordUserActivation(email, gameId, gameName) {
-  db.prepare(`
-    INSERT INTO user_activations (email, game_id, game_name, activated_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(email, game_id) DO UPDATE SET game_name = excluded.game_name, activated_at = excluded.activated_at
-  `).run(email, String(gameId), String(gameName), Date.now());
+  stmtRecordUserActivation.run(email, String(gameId), String(gameName), Date.now());
 }
 
 // Sync library to user_activations: drop missing, never add (quota).
 const syncUserLibraryTx = db.transaction((email, games) => {
   const keep = new Set(games.map((g) => g.id));
-  const existing = db.prepare('SELECT game_id FROM user_activations WHERE email = ?').all(email);
-  const del = db.prepare('DELETE FROM user_activations WHERE email = ? AND game_id = ?');
-  for (const r of existing) if (!keep.has(r.game_id)) del.run(email, r.game_id);
+  for (const r of stmtUserActivationIds.all(email)) if (!keep.has(r.game_id)) stmtDeleteUserActivation.run(email, r.game_id);
 });
 const stmtHasUserActivation = db.prepare('SELECT 1 FROM user_activations WHERE email = ? AND game_id = ?');
 function hasUserActivation(email, gameId) { return !!stmtHasUserActivation.get(email, String(gameId)); }
 function syncUserLibrary(email, games) { syncUserLibraryTx(email, games); }
 
 function getUserActivations(email, limit = 100) {
-  return db.prepare('SELECT game_id, game_name, activated_at FROM user_activations WHERE email = ? ORDER BY activated_at DESC LIMIT ?').all(email, limit);
+  return stmtUserActivations.all(email, limit);
 }
 
 function getTopGames(limit = 5) {
-  return db.prepare('SELECT game_id, game_name, count FROM game_activations ORDER BY count DESC LIMIT ?').all(limit);
+  return stmtTopGames.all(limit);
 }
 
 const stmtInsertReferralPayout = db.prepare(`
   INSERT INTO referral_payouts (referrer_email, referred_email, sapphires, commission, key_code, item, created_at)
   VALUES (@referrer_email, @referred_email, @sapphires, @commission, @key_code, @item, @created_at)
 `);
-const stmtGetReferralPayouts = db.prepare(`
+const stmtGetReferralPayouts = /** @type {Stmt<[string, number], PayoutRow>} */ (db.prepare(`
   SELECT referred_email, sapphires, commission, key_code, item, created_at
   FROM referral_payouts WHERE referrer_email = ? ORDER BY created_at DESC LIMIT ?
-`);
-const stmtSumReferralCommission = db.prepare(`
+`));
+const stmtSumReferralCommission = /** @type {Stmt<[string], { total: number }>} */ (db.prepare(`
   SELECT COALESCE(SUM(commission), 0) AS total FROM referral_payouts WHERE referrer_email = ?
-`);
+`));
 
 function getReferralPayouts(referrerEmail, limit = 200) {
   return stmtGetReferralPayouts.all(referrerEmail, limit);
 }
 // Referrers with unpaid commission, biggest balance first.
-const stmtEarners = db.prepare(`
+const stmtEarners = /** @type {Stmt<[], EarnerRow>} */ (db.prepare(`
   SELECT u.email, u.referral_code, e.total AS earned, e.total - COALESCE(p.total, 0) AS balance,
          (SELECT COUNT(*) FROM users r WHERE r.referred_by = u.referral_code) AS referred
   FROM users u
@@ -393,7 +346,7 @@ const stmtEarners = db.prepare(`
   LEFT JOIN (SELECT referrer_email, SUM(amount) AS total FROM referral_paid GROUP BY referrer_email) p ON p.referrer_email = u.email
   WHERE u.referral_code IS NOT NULL AND u.referral_code != '' AND balance > 0
   ORDER BY balance DESC
-`);
+`));
 function getEarners() { return stmtEarners.all(); }
 function getReferralEarnings(referrerEmail) {
   return stmtSumReferralCommission.get(referrerEmail).total;
@@ -426,28 +379,28 @@ function activateKeyTx(userObj, keyObj, payout) {
 }
 
 
-const stmtGetAllSteamDescs  = db.prepare('SELECT game_id, description FROM steam_desc_cache');
+const stmtGetAllSteamDescs  = /** @type {Stmt<[], { game_id: string, description: string }>} */ (db.prepare('SELECT game_id, description FROM steam_desc_cache'));
 const stmtUpsertSteamDesc   = db.prepare(`
   INSERT INTO steam_desc_cache (game_id, description, updated_at) VALUES (@game_id, @description, @updated_at)
   ON CONFLICT(game_id) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at
 `);
 
-const stmtGetAllSteamGenres = db.prepare('SELECT game_id, genres FROM steam_genre_cache');
+const stmtGetAllSteamGenres = /** @type {Stmt<[], { game_id: string, genres: string }>} */ (db.prepare('SELECT game_id, genres FROM steam_genre_cache'));
 const stmtUpsertSteamGenres = db.prepare(`
   INSERT INTO steam_genre_cache (game_id, genres, updated_at) VALUES (@game_id, @genres, @updated_at)
   ON CONFLICT(game_id) DO UPDATE SET genres = excluded.genres, updated_at = excluded.updated_at
 `);
 
-const stmtGetRental = db.prepare('SELECT * FROM game_rentals WHERE email = ? AND game_id = ?');
+const stmtGetRental = /** @type {Stmt<[string, string], RentalRow>} */ (db.prepare('SELECT * FROM game_rentals WHERE email = ? AND game_id = ?'));
 const stmtUpsertRental = db.prepare(`
   INSERT INTO game_rentals (email, game_id, game_name, section, expires_at)
   VALUES (@email, @game_id, @game_name, @section, @expires_at)
   ON CONFLICT(email, game_id) DO UPDATE SET
     game_name = excluded.game_name, section = excluded.section, expires_at = excluded.expires_at
 `);
-const stmtGetActiveRentals = db.prepare(
+const stmtGetActiveRentals = /** @type {Stmt<[string, number], ActiveRentalRow>} */ (db.prepare(
   'SELECT game_id, game_name, section, expires_at FROM game_rentals WHERE email = ? AND expires_at > ?'
-);
+));
 
 function getRental(email, gameId) { return stmtGetRental.get(email, gameId) ?? null; }
 function getActiveRentals(email, now = Date.now()) { return stmtGetActiveRentals.all(email, now); }
@@ -464,10 +417,10 @@ const rentGameTx = userTx((userObj, gameId, gameName, section, expiresAt) => {
 const stmtAddReferralPaid = db.prepare(
   'INSERT INTO referral_paid (referrer_email, amount, paid_by, created_at) VALUES (?, ?, ?, ?)'
 );
-const stmtSumReferralPaid = db.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM referral_paid WHERE referrer_email = ?');
-const stmtListReferralPaid = db.prepare(
+const stmtSumReferralPaid = /** @type {Stmt<[string], { total: number }>} */ (db.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM referral_paid WHERE referrer_email = ?'));
+const stmtListReferralPaid = /** @type {Stmt<[string, number], PaidRow>} */ (db.prepare(
   'SELECT amount, created_at FROM referral_paid WHERE referrer_email = ? ORDER BY created_at DESC LIMIT ?'
-);
+));
 function addReferralPaid(email, amount, paidBy) { return stmtAddReferralPaid.run(email, amount, paidBy ?? null, Date.now()).lastInsertRowid; }
 function getReferralPaid(email) { return stmtSumReferralPaid.get(email).total; }
 function getReferralPaidList(email, limit = 25) { return stmtListReferralPaid.all(email, limit); }
@@ -504,16 +457,25 @@ const stmtStampNewUser = db.prepare(`
   UPDATE users SET created_at = ?, public_id = (SELECT COALESCE(MAX(public_id), 0) + 1 FROM users)
   WHERE email = ? AND public_id IS NULL
 `);
-const stmtUserMeta = db.prepare('SELECT public_id, created_at FROM users WHERE email = ?');
-const stmtEmailByPublicId = db.prepare('SELECT email FROM users WHERE public_id = ?');
+const stmtUserMeta = /** @type {Stmt<[string], { public_id: number | null, created_at: number | null }>} */ (db.prepare('SELECT public_id, created_at FROM users WHERE email = ?'));
+const stmtEmailByPublicId = /** @type {Stmt<[number], { email: string }>} */ (db.prepare('SELECT email FROM users WHERE public_id = ?'));
 function stampNewUser(email) { stmtStampNewUser.run(Date.now(), email); }
 function getUserMeta(email) { return stmtUserMeta.get(email) ?? { public_id: null, created_at: null }; }
 function getEmailByPublicId(id) { return stmtEmailByPublicId.get(Number(id))?.email ?? null; }
 
 
 
+// Server state that survives restarts (kv table).
+const stmtGetState = /** @type {Stmt<[string], { value: string }>} */ (db.prepare('SELECT value FROM kv WHERE key = ?'));
+const stmtSetState = db.prepare(`
+  INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
+  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+`);
+function getState(key) { return stmtGetState.get(key)?.value ?? null; }
+function setState(key, value) { stmtSetState.run(key, value, Date.now()); }
+
 // Health check: the database file answers a query.
-const stmtPing = db.prepare('SELECT COUNT(*) AS n FROM users');
+const stmtPing = /** @type {Stmt<[], { n: number }>} */ (db.prepare('SELECT COUNT(*) AS n FROM users'));
 function ping() { return stmtPing.get().n; }
 
 // Catalog tables games + game_depots in order.
@@ -521,9 +483,9 @@ const getGameCatalog = () => require('./lib/gamesStore').listAll(db);
 
 module.exports = {
   ...security, ...discord, ...devices, ...friends, ...support, ...profiles,
-  // Raw handle for routes owning tables (pay.js).
+  // Raw handle for routes owning their own tables.
   raw: db,
-  init, ping, getGameCatalog,
+  init, ping, getGameCatalog, getState, setState,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, rebindHwid, getUserByReferralCode, isReferralCodeTaken,
   saveUser, setOnStatusChange, createUser, deleteUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
   getKey, saveKey, getAllKeys, activateKeyTx,

@@ -110,7 +110,7 @@ module.exports = [
     up: (db) => store.createTables(db),
   },
   {
-    // Direct payments (pay.js); status pending -> paid | failed; wallet fields.
+    // Orders of the removed payment system (kept as history); status pending -> paid | failed.
     name: 'orders',
     up: (db) => db.exec(`
       CREATE TABLE orders (
@@ -143,5 +143,10 @@ module.exports = [
     // users.referred_by: referral lookups by code.
     name: 'users.referred_by',
     up: (db) => db.exec('CREATE INDEX idx_users_referred_by ON users (referred_by)'),
+  },
+  {
+    // Small server state kept across restarts (rooms.js lobby snapshot).
+    name: 'kv',
+    up: (db) => db.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)'),
   },
 ];
