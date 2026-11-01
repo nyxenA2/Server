@@ -151,7 +151,29 @@ try {
   assert.equal((await call('POST', `/api/rooms/${inv.roomId}/join`, b)).body.room.players, 2);
   assert.equal((await call('POST', '/api/rooms/invite', a, { nickname: 'Nickb' })).status, 409); // already inside
 
+  // packet relay over WebSocket: members of one lobby only, frames addressed by slot
+  const { default: WebSocket } = await import('ws');
+  const relayUrl = (room) => `ws://127.0.0.1:${PORT}/api/rooms/relay?room=${room}`;
+  const open = (token, room) => new Promise((resolve) => {
+    const ws = new WebSocket(relayUrl(room), { headers: token ? { authorization: 'Bearer ' + token } : {} });
+    ws.once('open', () => resolve(ws));
+    ws.once('error', () => resolve(null));
+    ws.once('unexpected-response', () => resolve(null));
+  });
+  assert.equal(await open(c, room2.id), null); // not a member
+  assert.equal(await open(null, room2.id), null); // no token
+  const [wa, wb] = [await open(a, room2.id), await open(b, room2.id)];
+  assert.ok(wa && wb);
+  const slots = (await call('GET', '/api/rooms/me', a)).body.room.slots;
+  const got = new Promise((resolve) => wb.once('message', (d) => resolve(Buffer.from(d))));
+  wa.send(Buffer.from([slots.Nickb, 0x45, 1, 2, 3]));
+  const frame = await got;
+  assert.equal(frame[0], slots.Nicka); // the server stamps the sender's slot
+  assert.deepEqual([...frame.subarray(1)], [0x45, 1, 2, 3]);
+  const closed = new Promise((resolve) => wb.once('close', resolve));
   await call('POST', '/api/rooms/leave', b);
+  await closed; // leaving the lobby ends the relay
+  wa.close();
 
   // error reports: any account sends, only the admin reads
   const rep = await call('POST', '/api/reports', b, { note: 'не запускается', version: '0.1.42', clientLog: 'boom', diagnostics: { net: 'ok' } });

@@ -110,6 +110,8 @@ process.on('exit', () => {
   try { rooms.saveRooms(); } catch (e) { console.error('[ROOMS] snapshot failed:', e.message); }
 });
 
-app.listen(PORT, HOST, () => {
+const server = app.listen(PORT, HOST, () => {
   console.log(`[GRIM] Сервер запущен на ${HOST}:${PORT} | Пользователей: ${db.getAllUsers().length}`);
 });
+// Lobby relay WebSocket (rooms.js).
+rooms.attachRelay(server);
