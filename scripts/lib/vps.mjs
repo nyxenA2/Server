@@ -31,3 +31,10 @@ export function openVps() {
     throw e;
   }
 }
+
+/** ADMIN_SECRET from the environment, else from the server's .env (no local copy of it is kept). */
+export function adminSecret(vps) {
+  const s = process.env.ADMIN_SECRET || vps.ssh("grep -m1 '^ADMIN_SECRET=' /root/nova-server/.env | cut -d= -f2-").trim();
+  if (!s) throw new Error('ADMIN_SECRET not found (env or /root/nova-server/.env on the VPS)');
+  return s;
+}
