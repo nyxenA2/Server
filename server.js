@@ -37,7 +37,8 @@ app.use(express.json({ limit: '1mb' }));
 // Express 5 leaves req.body undefined; handlers expect {}.
 app.use((req, _res, next) => { req.body ??= {}; next(); });
 
-app.use(globalLimiter);
+// Cover art is cached by browsers and capped by nginx (per_ip_art): a catalog page alone would spend the 1000/15 min budget.
+app.use((req, res, next) => (req.path.startsWith('/api/art/') ? next() : globalLimiter(req, res, next)));
 
 // Housekeeping: spent download tokens and expired login lockouts.
 setInterval(() => { db.pruneExpiredDownloadTokens(); db.pruneLoginFails(); }, 5 * 60 * 1000).unref();
