@@ -133,6 +133,33 @@ async function authenticateByEmail(email, password, ip) {
   return { user };
 }
 
+// Rest of a launcher login once the account is proven (password or Discord): device claims, PC binding, token.
+// Answers the request itself and returns null when refused.
+function launcherSession(req, res, user, hwid) {
+  const dev = deviceClaims(req, res, user.email);
+  if (!dev) return null;
+  // Judged from the live user, after the last await: parallel logins all hold the same stale copy from before bcrypt, and only the first may pay.
+  const firstPcLogin = webOnly(db.getUserByEmail(user.email));
+  if (!dev.did && user.hwid !== hwid) {
+    // Unverified or admin-unbound hardware: follow the user.
+    const unbound = user.email_verified !== 1 || String(user.hwid).startsWith('unbound:');
+    const canRebind = unbound && hwid && !String(hwid).startsWith('unbound:')
+      && freeHwidForClaim(hwid, user.email);
+    // Right password: not a failed login.
+    if (!canRebind) { res.status(403).json({ error: 'Hardware mismatch' }); return null; }
+    db.rebindHwid(user.email, hwid);
+  }
+  // First launcher login of a website account: mark it as having a PC (device logins keep the old hwid)
+  // and pay the referral welcome bonus /api/verify-email held back.
+  if (firstPcLogin) {
+    if (webOnly(db.getUserByEmail(user.email))) db.rebindHwid(user.email, `unbound:${user.email}`);
+    const u = db.getUserByEmail(user.email);
+    if (u.email_verified === 1 && u.referred_by) db.addSapphires(u.email, 25);
+  }
+  db.noteAccountIp(user.email, req.ip);
+  return jwt.sign({ email: user.email, ...(dev.did ? { did: dev.did } : { hwid }), tv: user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
+}
+
 router.post('/api/login', authLimiter, async (req, res) => {
   const { password, hwid } = req.body;
   const email = normEmail(req.body.email);
@@ -141,29 +168,8 @@ router.post('/api/login', authLimiter, async (req, res) => {
   const auth = await authenticateByEmail(email, password, req.ip);
   if (auth.error === 'locked') return res.status(429).json({ error: 'Too many failed attempts, try later' });
   if (auth.error === 'invalid') return res.status(400).json({ error: 'Wrong data' });
-  const dev = deviceClaims(req, res, auth.user.email);
-  if (!dev) return;
-  // Judged from the live user, after the last await: parallel logins all hold the same stale copy from before bcrypt, and only the first may pay.
-  const firstPcLogin = webOnly(db.getUserByEmail(auth.user.email));
-  if (!dev.did && auth.user.hwid !== hwid) {
-    // Unverified or admin-unbound hardware: follow the user.
-    const unbound = auth.user.email_verified !== 1 || String(auth.user.hwid).startsWith('unbound:');
-    const canRebind = unbound && hwid && !String(hwid).startsWith('unbound:')
-      && freeHwidForClaim(hwid, auth.user.email);
-    // Right password: not a failed login.
-    if (!canRebind) return res.status(403).json({ error: 'Hardware mismatch' });
-    db.rebindHwid(auth.user.email, hwid);
-  }
-  // First launcher login of a website account: mark it as having a PC (device logins keep the old hwid)
-  // and pay the referral welcome bonus /api/verify-email held back.
-  if (firstPcLogin) {
-    if (webOnly(db.getUserByEmail(auth.user.email))) db.rebindHwid(auth.user.email, `unbound:${auth.user.email}`);
-    const u = db.getUserByEmail(auth.user.email);
-    if (u.email_verified === 1 && u.referred_by) db.addSapphires(u.email, 25);
-  }
-  db.noteAccountIp(auth.user.email, req.ip);
-  const token = jwt.sign({ email, ...(dev.did ? { did: dev.did } : { hwid }), tv: auth.user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
-  res.json({ token });
+  const token = launcherSession(req, res, auth.user, hwid);
+  if (token) res.json({ token });
 });
 
 // Web login, no hwid; token scope 'web' is rejected by requireAuth() except on the status route.
@@ -297,4 +303,4 @@ router.post('/api/verify-email', codeLimiter, async (req, res) => {
   res.json({ success: true, contact_email: updates.contact_email || user.contact_email || null });
 });
 
-module.exports = router;
+module.exports = Object.assign(router, { launcherSession });

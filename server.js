@@ -44,6 +44,7 @@ app.use((req, res, next) => (req.path.startsWith('/api/art/') ? next() : globalL
 setInterval(() => { db.pruneExpiredDownloadTokens(); db.pruneLoginFails(); }, 5 * 60 * 1000).unref();
 
 app.use(require('./routes/auth'));
+app.use(require('./routes/discordAuth'));
 app.use(require('./routes/referrals'));
 app.use(require('./routes/shop'));
 app.use(require('./routes/account'));
