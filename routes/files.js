@@ -84,23 +84,35 @@ function rewriteOnlineUrlForExclusive(req, isOnline, appId) {
 
 // Quota is spent on the first .lua download (client calls are advisory). Re-downloads and rentals are free.
 // Returns null to proceed, else the 403 body.
-function chargeActivation(user, appId) {
+function chargeActivation(user, appId, permanent = false) {
   const id = String(appId);
   if (hasRental(user, id) || db.hasUserActivation(user.email, id)) return null;
   // Unverified accounts are free to make in bulk; each would otherwise get its own quota.
   if (user.email_verified !== 1) return { error: 'Email not verified' };
   const u = refreshUserStatus({ ...db.getUserByEmail(user.email) ?? user });
-  const limit = (TIER_LIMITS[String(u.tier).toUpperCase()] ?? 1) + (u.extra_activations || 0);
-  if (u.activations_this_cycle >= limit) {
-    db.saveUser(u);
-    return { error: 'Limit reached', reset_in: CYCLE_TIME - (Date.now() - u.last_cycle_start) };
+  const tier = String(u.tier).toUpperCase();
+  const ultra = tier === 'ULTRA' || tier === 'MAX';
+  const resetIn = CYCLE_TIME - (Date.now() - u.last_cycle_start);
+  if (permanent) {
+    if (!ultra || db.countPermanentActivations(u.email, u.last_cycle_start) >= 1) {
+      db.saveUser(u);
+      return { error: 'Limit reached', reset_in: resetIn };
+    }
+  } else {
+    const limit = (ultra ? 4 : (TIER_LIMITS[tier] ?? 1)) + (u.extra_activations || 0);
+    if (u.activations_this_cycle >= limit) {
+      db.saveUser(u);
+      return { error: 'Limit reached', reset_in: resetIn };
+    }
+    db.saveUser({ ...u, activations_this_cycle: u.activations_this_cycle + 1 });
   }
-  db.saveUser({ ...u, activations_this_cycle: u.activations_this_cycle + 1 });
   const name = catalog.GAME_NAMES.get(id) ?? id;
   try { db.recordGameActivation(id, name); } catch (e) { console.error('[FILES] top-games counter:', e.message); }
-  db.recordUserActivation(user.email, id, name);
+  db.recordUserActivation(user.email, id, name, permanent ? 1 : 0);
   return null;
 }
+
+const wantsPermanent = (req) => req.query.permanent === '1' || req.headers['x-permanent'] === '1';
 
 // Online addons spend no slot of their own: only for a game this account activated or rents, else one MAX plan mirrors them all.
 const ownsApp = (user, appId) => hasRental(user, String(appId)) || db.hasUserActivation(user.email, String(appId));
@@ -184,7 +196,7 @@ function fileGate(req, res, next) {
     if (tooManyNetworks(user.email, req.ip)) return res.status(429).json(NETS_ERROR);
     if (isOnline && !ownsApp(user, appId))
       return res.status(403).json({ error: 'Activate the game first' });
-    const over = isLua && chargeActivation(user, appId);
+    const over = isLua && chargeActivation(user, appId, wantsPermanent(req));
     if (over) return res.status(403).json(over);
 
     // Burn the nonce only when the request will be served.
@@ -207,7 +219,7 @@ function fileGate(req, res, next) {
   if (tooManyNetworks(user.email, req.ip)) return res.status(429).json(NETS_ERROR);
   if (isOnline && !ownsApp(user, appId))
     return res.status(403).json({ error: 'Activate the game first' });
-  const over = isLua && chargeActivation(user, appId);
+  const over = isLua && chargeActivation(user, appId, wantsPermanent(req));
   if (over) return res.status(403).json(over);
   req._fileUser = user;
   rewriteOnlineUrlForExclusive(req, isOnline, appId);

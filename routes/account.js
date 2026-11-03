@@ -9,10 +9,15 @@ const { catalog, hasRental } = require('../lib/catalog');
 
 const router = express.Router();
 
+const isUltra = (u) => u.tier === 'ULTRA' || u.tier === 'MAX';
+// FREE keeps no history past one cycle.
+const pruneFree = (u) => { if (u.tier === 'FREE') db.pruneExpiredFreeActivations(u.email, Date.now() - CYCLE_TIME); };
+
 router.get('/api/user-status', (req, res) => {
   let user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   user = freshUser(user);
+  pruneFree(user);
   // Caller's own Discord link (shown on the web profile).
   const discordLink = db.getDiscordLinkByEmail(user.email);
   /** @type {import('../contract/api.js').AccountStatus} */
@@ -20,7 +25,9 @@ router.get('/api/user-status', (req, res) => {
     tier:             user.tier,
     activations:      user.activations_this_cycle,
     extra:            user.extra_activations,
-    base_limit:       TIER_LIMITS[user.tier] ?? 1,
+    base_limit:       isUltra(user) ? 4 : (TIER_LIMITS[user.tier] ?? 1),
+    permanent_limit:  isUltra(user) ? 1 : 0,
+    permanent_activations: isUltra(user) ? db.countPermanentActivations(user.email, user.last_cycle_start) : 0,
 
     unlimited:        false,
     limit_reset_at:   new Date(user.last_cycle_start + CYCLE_TIME).toISOString(),
@@ -124,12 +131,18 @@ router.post('/api/check-limit', (req, res) => {
   if (!user) return;
   user = refreshUserStatus({ ...user });
   db.saveUser(user);
+  pruneFree(user);
   // Activated or rented games re-download free (chargeActivation in files.js).
   const gameId = req.body?.game_id != null ? String(req.body.game_id) : null;
   if (gameId && (db.hasUserActivation(user.email, gameId) || hasRental(user, gameId)))
     return res.json({ allowed: true, remaining: null });
 
-  const baseLimit  = TIER_LIMITS[user.tier] ?? 1;
+  if (req.body?.permanent) {
+    const used = isUltra(user) ? db.countPermanentActivations(user.email, user.last_cycle_start) : 1;
+    if (!isUltra(user) || used >= 1) return res.status(403).json({ allowed: false, error: 'Limit reached', reset_in: CYCLE_TIME - (Date.now() - user.last_cycle_start) });
+    return res.json({ allowed: true, remaining: 1 - used, permanent: true });
+  }
+  const baseLimit  = isUltra(user) ? 4 : (TIER_LIMITS[user.tier] ?? 1);
   const totalLimit = baseLimit + (user.extra_activations || 0);
   if (user.activations_this_cycle < totalLimit) {
     return res.json({ allowed: true, remaining: totalLimit - user.activations_this_cycle });
@@ -140,7 +153,14 @@ router.post('/api/check-limit', (req, res) => {
 
 // Slot is spent by the .lua download itself (chargeActivation); this only answers success.
 router.post('/api/confirm-activation', (req, res) => {
-  if (!requireAuth(req, res)) return;
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const appId = req.body?.game_id ?? req.body?.app_id;
+  if (req.body?.permanent && isUltra(user) && appId != null && db.hasUserActivation(user.email, appId)
+    && db.countPermanentActivations(user.email, user.last_cycle_start) < 1) {
+    const id = String(appId);
+    db.recordUserActivation(user.email, id, catalog.GAME_NAMES.get(id) ?? id, 1);
+  }
   res.json({ success: true });
 });
 
@@ -166,11 +186,14 @@ router.post('/api/sync-library', profileLimiter, (req, res) => {
 router.get('/api/my-activations', (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
+  pruneFree(user);
   res.json({
     items: db.getUserActivations(user.email).map((r) => ({
       game_id: r.game_id,
       game_name: r.game_name,
       activated_at: new Date(r.activated_at).toISOString(),
+      is_permanent: !!r.is_permanent,
+      expires_at: r.is_permanent ? null : new Date(r.activated_at + CYCLE_TIME).toISOString(),
     })),
   });
 });

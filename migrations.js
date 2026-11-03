@@ -149,4 +149,14 @@ module.exports = [
     name: 'kv',
     up: (db) => db.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)'),
   },
+  {
+    // Ultra permanent slot; the exclusive section is merged into unique.
+    name: 'user_activations.permanent_and_exclusive_merge',
+    up: (db) => {
+      // schema.js addColumn may have added it already on this start
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('user_activations') WHERE name = 'is_permanent'").get())
+        db.exec('ALTER TABLE user_activations ADD COLUMN is_permanent INTEGER NOT NULL DEFAULT 0');
+      db.exec("UPDATE games SET category = 'unique' WHERE category = 'exclusive'");
+    },
+  },
 ];

@@ -53,6 +53,7 @@ function applyLegacySchema(db) {
       game_id      TEXT NOT NULL,
       game_name    TEXT NOT NULL,
       activated_at INTEGER NOT NULL,
+      is_permanent INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (email, game_id)
     );
     CREATE TABLE IF NOT EXISTS login_fails (
@@ -148,6 +149,7 @@ function applyLegacySchema(db) {
   addColumn(db, 'users', 'last_login_ymd TEXT');
   // Promoter: admin-flagged affiliate account (/api/admin/set-promoter).
   addColumn(db, 'users', 'is_promoter INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'user_activations', 'is_permanent INTEGER NOT NULL DEFAULT 0');
   // Old keys were all FunPay packs: default keeps their commission.
   addColumn(db, 'keys', "source TEXT NOT NULL DEFAULT 'funpay'");
 

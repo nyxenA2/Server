@@ -3,6 +3,7 @@
 // Friends and rooms have their own selftests.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -16,7 +17,7 @@ const exclusiveGames = createRequire(import.meta.url)('../lib/gamesStore.js').re
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-api-selftest-'));
 const STORAGE = path.join(tmp, 'storage');
 const PORT = 3993, B = `http://127.0.0.1:${PORT}`;
-const SECRETS = { ALLOW_PASSWORD_SIGNUP: '1',  ADMIN_SECRET: 'selftest-admin-secret', DISCORD_BOT_SECRET: 'selftest-discord-secret', BOT_ADMIN_SECRET: 'selftest-bot-admin-secret-0123456789abcdef' };
+const SECRETS = { ALLOW_PASSWORD_SIGNUP: '1',  ADMIN_SECRET: 'selftest-admin-secret', DISCORD_BOT_SECRET: 'selftest-discord-secret', BOT_ADMIN_SECRET: 'selftest-bot-admin-secret-0123456789abcdef', ENOT_SHOP_ID: 'selftest-shop', ENOT_SECRET: 'selftest-enot', ENOT_SECRET2: 'selftest-enot-2' };
 const ADMIN = { 'x-admin-secret': SECRETS.ADMIN_SECRET };
 const DISCORD = { 'x-discord-bot-secret': SECRETS.DISCORD_BOT_SECRET };
 const BOT = { 'x-bot-admin-secret': SECRETS.BOT_ADMIN_SECRET, 'x-bot-admin-actor': 'selftest' };
@@ -310,16 +311,37 @@ try {
   assert.equal((await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-b@selftest.local', tier: 'PRO', days: 30 } })).body.tier, 'PRO'); ok('set tier');
   assert.equal((await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-b@selftest.local', tier: 'GOLD', days: 30 } })).status, 400);
   assert.equal((await call('POST', '/api/bot-admin/user/reset-limits', { headers: BOT, body: { email: 'apitest-b@selftest.local' } })).status, 200);
+  section('Enot payments');
+  {
+    const sql = new (createRequire(import.meta.url)('better-sqlite3'))(path.join(tmp, 'test.db'));
+    const exp = () => sql.prepare('SELECT exp_date FROM users WHERE email = ?').get('apitest-b@selftest.local').exp_date;
+    const order = (id, rub) => sql.prepare("INSERT INTO orders (id, email, item, method, rub, status, provider_ref, created_at) VALUES (?, 'apitest-b@selftest.local', 'tier:PRO:7', 'enot', ?, 'pending', ?, ?)").run(id, rub, 'inv-' + id, Date.now());
+    const sign = (o) => crypto.createHmac('sha256', SECRETS.ENOT_SECRET2).update(JSON.stringify(Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1))))).digest('hex');
+    const hook = (o, sig = sign(o)) => call('POST', '/api/pay/enot/hook', { body: o, headers: { 'x-api-sha256-signature': sig } });
+    const hookBody = (id, amount) => ({ amount, credited: amount, invoice_id: 'inv-' + id, order_id: id, pay_service: 'card', status: 'success', type: 1 });
+    order('o1', 109); order('o2', 109);
+    const before = exp();
+    assert.equal((await hook(hookBody('o1', '109.00'), 'bad')).status, 401); assert.equal(exp(), before); ok('bad signature grants nothing');
+    assert.equal((await hook(hookBody('o1', '50.00'))).text, 'OK'); assert.equal(exp(), before);
+    assert.equal(sql.prepare("SELECT status FROM orders WHERE id = 'o1'").get().status, 'failed'); ok('underpaid order grants nothing');
+    assert.equal((await hook(hookBody('o2', '109.00'))).text, 'OK');
+    assert.equal(exp(), before + 7 * 24 * 60 * 60 * 1000); ok('paid order extends the running tier');
+    await hook(hookBody('o2', '109.00')); assert.equal(exp(), before + 7 * 24 * 60 * 60 * 1000); ok('repeated webhook does not extend twice');
+    assert.equal((await hook(hookBody('nope', '109.00'))).status, 404); ok('unknown order');
+    assert.equal((await call('POST', '/api/pay/create', { body: { tier: 'VIP', days: 30 } })).status, 401); ok('create needs a login');
+    sql.close();
+  }
+
   const promo = (await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 50 } })).body.key;
   assert.match(promo.code, /^NOVA-[0-9A-F]{12}$/); assert.equal(promo.source, 'admin'); ok('promo code');
   assert.equal((await call('POST', '/api/bot-admin/promo', { headers: BOT, body: { reward: 'sapphires', amount: 0 } })).status, 400);
-  assert.deepEqual((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners.map((p) => [p.email, p.balance]), [['apitest-a@selftest.local', 192]]); ok('earners list');
-  assert.equal((await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 193 } })).status, 400); ok('cannot pay more than the balance');
+  assert.deepEqual((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners.map((p) => [p.email, p.balance]), [['apitest-a@selftest.local', 192 + 59]]); ok('earners list (incl. the Enot order commission)');
+  assert.equal((await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 252 } })).status, 400); ok('cannot pay more than the balance');
   const paid = (await call('POST', '/api/bot-admin/payouts/mark', { headers: BOT, body: { email: 'apitest-a@selftest.local', amount: 100 } })).body;
-  assert.equal(paid.balance, 92); assert.equal(paid.paid, 100); ok('payout marked, balance drops');
+  assert.equal(paid.balance, 151); assert.equal(paid.paid, 100); ok('payout marked, balance drops');
   const led2 = (await call('GET', '/api/referral-ledger', { token: A })).body;
-  assert.equal(led2.balance, 92); assert.equal(led2.paid[0].amount, 100); ok('ledger shows the balance and payouts');
-  assert.equal((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners[0].balance, 92); ok('earners show what is left');
+  assert.equal(led2.balance, 151); assert.equal(led2.paid[0].amount, 100); ok('ledger shows the balance and payouts');
+  assert.equal((await call('GET', '/api/bot-admin/earners', { headers: BOT })).body.earners[0].balance, 151); ok('earners show what is left');
 
   section('self-service hardware reset');
   assert.equal((await call('POST', '/api/unbind-hwid', { token: A })).body.success, true); ok('unbind');

@@ -289,21 +289,26 @@ const stmtRecordGameActivation = db.prepare(`
   ON CONFLICT(game_id) DO UPDATE SET count = count + 1, game_name = excluded.game_name
 `);
 const stmtRecordUserActivation = db.prepare(`
-  INSERT INTO user_activations (email, game_id, game_name, activated_at) VALUES (?, ?, ?, ?)
-  ON CONFLICT(email, game_id) DO UPDATE SET game_name = excluded.game_name, activated_at = excluded.activated_at
+  INSERT INTO user_activations (email, game_id, game_name, activated_at, is_permanent) VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(email, game_id) DO UPDATE SET game_name = excluded.game_name, activated_at = excluded.activated_at, is_permanent = max(user_activations.is_permanent, excluded.is_permanent)
 `);
 const stmtUserActivationIds = /** @type {Stmt<[string], { game_id: string }>} */ (db.prepare('SELECT game_id FROM user_activations WHERE email = ?'));
 const stmtDeleteUserActivation = db.prepare('DELETE FROM user_activations WHERE email = ? AND game_id = ?');
-const stmtUserActivations = /** @type {Stmt<[string, number], ActivationRow>} */ (db.prepare('SELECT game_id, game_name, activated_at FROM user_activations WHERE email = ? ORDER BY activated_at DESC LIMIT ?'));
+const stmtUserActivations = /** @type {Stmt<[string, number], ActivationRow>} */ (db.prepare('SELECT game_id, game_name, activated_at, is_permanent FROM user_activations WHERE email = ? ORDER BY activated_at DESC LIMIT ?'));
 const stmtTopGames = /** @type {Stmt<[number], TopGameRow>} */ (db.prepare('SELECT game_id, game_name, count FROM game_activations ORDER BY count DESC LIMIT ?'));
 
 function recordGameActivation(gameId, gameName) {
   stmtRecordGameActivation.run(String(gameId), String(gameName));
 }
 
-function recordUserActivation(email, gameId, gameName) {
-  stmtRecordUserActivation.run(email, String(gameId), String(gameName), Date.now());
+function recordUserActivation(email, gameId, gameName, isPermanent = 0) {
+  stmtRecordUserActivation.run(email, String(gameId), String(gameName), Date.now(), isPermanent ? 1 : 0);
 }
+
+const stmtCountPermanent = db.prepare('SELECT COUNT(*) AS n FROM user_activations WHERE email = ? AND is_permanent = 1 AND activated_at >= ?');
+const stmtPruneFree = db.prepare('DELETE FROM user_activations WHERE email = ? AND activated_at < ? AND is_permanent = 0');
+function countPermanentActivations(email, since) { return stmtCountPermanent.get(email, since).n; }
+function pruneExpiredFreeActivations(email, before) { stmtPruneFree.run(email, before); }
 
 // Sync library to user_activations: drop missing, never add (quota).
 const syncUserLibraryTx = db.transaction((email, games) => {
@@ -353,9 +358,7 @@ function getReferralEarnings(referrerEmail) {
 }
 
 // `payout` logs the referrer's ruble cut in the same transaction; `payout.bonus` goes to sapphires.
-const activateKeyTxRaw = db.transaction((userObj, keyObj, payout) => {
-  const savedUser = saveUser(userObj);
-  saveKey(keyObj);
+function logPayout(payout) {
   if (payout?.bonus) addSapphires(payout.referrer_email, payout.bonus);
   if (payout) {
     stmtInsertReferralPayout.run({
@@ -368,6 +371,11 @@ const activateKeyTxRaw = db.transaction((userObj, keyObj, payout) => {
       created_at: Date.now(),
     });
   }
+}
+const activateKeyTxRaw = db.transaction((userObj, keyObj, payout) => {
+  const savedUser = saveUser(userObj);
+  saveKey(keyObj);
+  logPayout(payout);
   return savedUser;
 });
 function activateKeyTx(userObj, keyObj, payout) {
@@ -378,8 +386,25 @@ function activateKeyTx(userObj, keyObj, payout) {
   }
 }
 
+// Paid order -> user + referral payout in one transaction. The pending -> paid flip is the idempotency
+// guard: returns null when the order was already settled (repeated webhook).
+const stmtOrderPaid = db.prepare(
+  "UPDATE orders SET status = 'paid', paid_rub = @paid_rub, paid_at = @paid_at WHERE id = @id AND status = 'pending'");
+const payOrderTxRaw = db.transaction((orderId, paidRub, userObj, payout) => {
+  if (stmtOrderPaid.run({ id: orderId, paid_rub: paidRub, paid_at: Date.now() }).changes !== 1) return null;
+  const savedUser = saveUser(userObj);
+  logPayout(payout);
+  return savedUser;
+});
+function payOrderTx(orderId, paidRub, userObj, payout) {
+  try { return payOrderTxRaw(orderId, paidRub, userObj, payout); } catch (e) {
+    reloadUser(userObj.email);
+    if (payout) reloadUser(payout.referrer_email);
+    throw e;
+  }
+}
 
-const stmtGetAllSteamDescs  = /** @type {Stmt<[], { game_id: string, description: string }>} */ (db.prepare('SELECT game_id, description FROM steam_desc_cache'));
+const stmtGetAllSteamDescs = /** @type {Stmt<[], { game_id: string, description: string }>} */ (db.prepare('SELECT game_id, description FROM steam_desc_cache'));
 const stmtUpsertSteamDesc   = db.prepare(`
   INSERT INTO steam_desc_cache (game_id, description, updated_at) VALUES (@game_id, @description, @updated_at)
   ON CONFLICT(game_id) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at
@@ -488,9 +513,9 @@ module.exports = {
   init, ping, getGameCatalog, getState, setState,
   getUserByEmail, getUserByAnyEmail, getEmailByHwid, rebindHwid, getUserByReferralCode, isReferralCodeTaken,
   saveUser, setOnStatusChange, createUser, deleteUser, countReferralUsers, getReferredUsers, getAllUsers, resetAllActivationCycles, addSapphires, claimDailyLogin,
-  getKey, saveKey, getAllKeys, activateKeyTx,
+  getKey, saveKey, getAllKeys, activateKeyTx, payOrderTx,
   getReferralPayouts, getReferralEarnings, getEarners,
-  recordGameActivation, recordUserActivation, hasUserActivation, getUserActivations, syncUserLibrary, getTopGames,
+  recordGameActivation, recordUserActivation, countPermanentActivations, pruneExpiredFreeActivations, hasUserActivation, getUserActivations, syncUserLibrary, getTopGames,
   hasReferralPayoutFor,
   getAllSteamDescs, saveSteamDesc, getAllSteamGenres, saveSteamGenres,
   getRental, getActiveRentals, rentGameTx,

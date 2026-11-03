@@ -49,6 +49,31 @@ router.post('/api/activate-key', authLimiter, (req, res) => {
 // Key sources that carry a real price in `rub` (earn referral commission). Empty until the new payment flow lands.
 const PAID_SOURCES = new Set();
 
+// Adds `duration` ms of `newTier` to the user copy (key activation and paid orders). Returns an error string or null.
+function applyTier(user, newTier, duration) {
+  const currentRank = TIER_RANK[user.tier] ?? 0;
+  const newRank     = TIER_RANK[newTier]   ?? 0;
+  // STAFF has no exp_date.
+  if (user.tier === 'STAFF') return 'STAFF account: tier keys do not apply';
+  const now = Date.now();
+  const currentActive = user.exp_date && user.exp_date > now;
+  // Lower rank while higher tier runs would downgrade: reject.
+  if (newRank < currentRank && currentActive)
+    return `Already on a higher tier (${user.tier}) until it expires`;
+  if (!currentActive) {
+    user.exp_date = now + duration;
+  } else if (newRank === currentRank) {
+    user.exp_date += duration;
+  } else {
+    // Upgrade converts remaining days at the price ratio.
+    const left = user.exp_date - now;
+    const rate = (TIER_PRICE_30D[user.tier] ?? 0) / (TIER_PRICE_30D[newTier] ?? Infinity);
+    user.exp_date = now + duration + Math.floor(left * rate);
+  }
+  user.tier = newTier;
+  return null;
+}
+
 // Apply a key's reward and referral payout in one transaction (activate-key).
 // Returns { saved } or { error }.
 function redeemKey(email, key) {
@@ -61,29 +86,8 @@ function redeemKey(email, key) {
   if (reward === 'plus_one') {
     user.extra_activations = (user.extra_activations || 0) + 1;
   } else if (reward === 'tier_upgrade') {
-    const newTier     = String(key.tier).toUpperCase();
-    const duration    = (key.cycles || 1) * CYCLE_TIME;
-    const currentRank = TIER_RANK[user.tier] ?? 0;
-    const newRank     = TIER_RANK[newTier]   ?? 0;
-    // STAFF has no exp_date.
-    if (user.tier === 'STAFF')
-      return { error: 'STAFF account: tier keys do not apply' };
-    const now = Date.now();
-    const currentActive = user.exp_date && user.exp_date > now;
-    // Lower rank while higher tier runs would downgrade: reject.
-    if (newRank < currentRank && currentActive)
-      return { error: `Already on a higher tier (${user.tier}) until it expires` };
-    if (!currentActive) {
-      user.exp_date = now + duration;
-    } else if (newRank === currentRank) {
-      user.exp_date += duration;
-    } else {
-      // Upgrade converts remaining days at the price ratio.
-      const left = user.exp_date - now;
-      const rate = (TIER_PRICE_30D[user.tier] ?? 0) / (TIER_PRICE_30D[newTier] ?? Infinity);
-      user.exp_date = now + duration + Math.floor(left * rate);
-    }
-    user.tier = newTier;
+    const error = applyTier(user, String(key.tier).toUpperCase(), (key.cycles || 1) * CYCLE_TIME);
+    if (error) return { error };
   } else if (reward === 'reset_cooldown') {
     user.last_cycle_start       = Date.now();
     user.activations_this_cycle = 0;
@@ -178,3 +182,6 @@ router.get('/api/rentals', (req, res) => {
 
 module.exports = router;
 module.exports.redeemKey = redeemKey;
+module.exports.applyTier = applyTier;
+module.exports.REFERRAL_COMMISSION_RATE = REFERRAL_COMMISSION_RATE;
+module.exports.REFERRAL_BONUS = REFERRAL_BONUS;

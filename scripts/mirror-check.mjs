@@ -28,12 +28,12 @@ assert.deepEqual(obj(model, 'TIER_RANK'), TIER_RANK, 'TIER_RANK drift');
 assert.deepEqual(rentals(model), rentals(shop), 'RENTAL_PRICES drift');
 assert.equal(model.match(/FOREVER_AT = (\d+)/)[1], shop.match(/FOREVER_AT = (\d+)/)[1], 'FOREVER_AT drift');
 
-// Section min tier: exclusive=MAX unique=PRO adult=VIP (minRankForApp).
-const minTier = { exclusive: 'MAX', unique: 'PRO', adult: 'VIP', standard: 'FREE' };
+// Section min tier: unique=PRO adult=VIP (minRankForApp).
+const minTier = { unique: 'PRO', adult: 'VIP', standard: 'FREE' };
 for (const [section, tier] of Object.entries(minTier)) {
   assert.ok(new RegExp(String.raw`${section}:\s*'${tier}'`).test(model), `SECTION_MIN_TIER ${section}`);
 }
-for (const [ids, tier] of [['EXCLUSIVE_IDS', 'MAX'], ['UNIQUE_IDS', 'PRO'], ['ADULT_IDS', 'VIP']]) {
+for (const [ids, tier] of [['UNIQUE_IDS', 'PRO'], ['ADULT_IDS', 'VIP']]) {
   assert.ok(new RegExp(String.raw`${ids}\.has\(id\)\)\s*return TIER_RANK\.${tier}`).test(catalog), `catalog ${ids}`);
 }
 console.log('mirror check: OK');

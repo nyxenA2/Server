@@ -10,6 +10,9 @@ export interface AccountStatus {
   extra: number;
   /** Tier quota per 3 days. */
   base_limit: number;
+  /** Ultra/Max only: permanent slots per cycle and how many are used. */
+  permanent_limit?: number;
+  permanent_activations?: number;
   unlimited: boolean;
   limit_reset_at: string | null;
   tier_expiry: string | null;

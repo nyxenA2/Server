@@ -55,6 +55,7 @@ Applied: helmet, CORS allowlist, rate limiting, timingSafeEqual (see commit).
   the GGsel lots and the wallet/GGsel scripts are gone, and so is the site's checkout. Plans are
   bought through a Discord ticket and granted by an admin (`/api/bot-admin/user/tier`). The
   `orders` table stays as history. Plans now also come as 1, 7 and 14 days (`TIER_PRICES`).
+  **Payments are back (Enot, 2026-11-03)**: `routes/pay.js`, see docs/flows.md. Tier is granted only by the signed webhook.
 
 ## Not yet done
 
