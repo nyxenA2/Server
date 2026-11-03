@@ -35,6 +35,18 @@ assert.equal(await bcrypt.compare('anything', a.password), false, 'no password c
 await assert.rejects(() => accountFor({ id: young, in_guild: true }), /too new/);
 assert.equal(db.getAllUsers().length, 1, 'a refused sign-in creates nothing');
 
+
+// The bot's handles: e-mail, Discord id and <@mention> reach the same account; a Discord-born one is flagged by its key.
+const { userByHandle, isDiscordKey, legacyAuthOpen } = require('../lib/auth');
+assert.equal(userByHandle(old)?.email, a.email);
+assert.equal(userByHandle(`<@${old}>`)?.email, a.email);
+assert.equal(userByHandle(`<@!${old}>`)?.email, a.email);
+assert.equal(userByHandle(a.email)?.email, a.email);
+assert.equal(userByHandle('999999999999999999'), null);
+assert.equal(userByHandle(''), null);
+assert.ok(isDiscordKey(a.email) && !isDiscordKey('x@gmail.com'));
+assert.equal(legacyAuthOpen(), true, 'no LEGACY_AUTH_UNTIL = no deadline yet');
+
 try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* sqlite still holds the file on Windows */ }
 console.log('discord-gate selftest: OK');
 process.exit(0);

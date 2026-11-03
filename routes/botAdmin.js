@@ -6,7 +6,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const db = require('../db');
 const { ROOT } = require('../lib/config');
-const { normEmail, isBotAdmin, discordAccountPayload } = require('../lib/auth');
+const { isBotAdmin, discordAccountPayload, userByHandle } = require('../lib/auth');
 const { botAdminLimiter } = require('../lib/limiters');
 const { reloadGamesNow } = require('../lib/catalog');
 
@@ -22,9 +22,10 @@ router.use('/api/bot-admin', botAdminLimiter, (req, res, next) => {
 router.use(require('./botGames')); // catalog edits for the bot; behind the secret check above
 
 function botAdminUser(req, res) {
-  const email = normEmail(req.body?.email ?? req.query.email);
-  if (!email) { res.status(400).json({ error: 'Missing email' }); return null; }
-  const user = db.getUserByAnyEmail(email);
+  // `email` may also carry a Discord id or <@id> mention.
+  const handle = req.body?.email ?? req.query.email;
+  if (!handle) { res.status(400).json({ error: 'Missing email' }); return null; }
+  const user = userByHandle(handle);
   if (!user) { res.status(404).json({ error: 'Пользователь не найден' }); return null; }
   return user;
 }

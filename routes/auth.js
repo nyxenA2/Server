@@ -8,7 +8,7 @@ const { loginLocked, noteLoginFail, clearLoginFail, noteCodeFail, clearCodeFail 
 const { JWT_SECRET, DEBUG_CODES } = require('../lib/config');
 const { tooLong, EMAIL_RE, isDisposableEmail, canonEmail } = require('../lib/util');
 const {
-  safeEqual, normEmail, requireAuth, freeHwidForClaim, codeLocked, noteCodeGuessFail, mailBudget,
+  legacyAuthOpen, isDiscordKey, safeEqual, normEmail, requireAuth, freeHwidForClaim, codeLocked, noteCodeGuessFail, mailBudget,
   MAX_DEVICES, DEVICE_SECRET_RE, deviceIdOf, deviceName, devicesView, deviceSwapAvailableAt,
 } = require('../lib/auth');
 const { sendMail, generate6 } = require('../lib/mail');
@@ -18,10 +18,8 @@ const router = express.Router();
 
 // Password accounts are being retired for Discord sign-in (routes/discordAuth.js). Sign-up is closed unless ALLOW_PASSWORD_SIGNUP=1 (self-tests);
 // the old password routes work until LEGACY_AUTH_UNTIL (ISO date, unset = no deadline yet) so e-mail users can link their Discord.
-const legacyUntil = Date.parse(process.env.LEGACY_AUTH_UNTIL || '') || Infinity;
 const noSignup = (_req, res, next) => (process.env.ALLOW_PASSWORD_SIGNUP === '1' ? next() : res.status(410).json({ error: 'Регистрация только через Discord' }));
-const legacyOnly = (_req, res, next) => (Date.now() < legacyUntil ? next() : res.status(410).json({ error: 'Вход по паролю отключён: используй Discord' }));
-const discordOnlyMail = (email) => String(email).toLowerCase().endsWith('@discord.nova');
+const legacyOnly = (_req, res, next) => (legacyAuthOpen() ? next() : res.status(410).json({ error: 'Вход по паролю отключён: используй Discord' }));
 
 // Device claims for launchers sending `device_secret` ({} for older ones), or answers the request itself and returns null.
 // A new device past the limit must name `replace_device`, once per DEVICE_SWAP_MS.
@@ -218,7 +216,7 @@ router.post('/api/forgot-password', legacyOnly, codeLimiter, async (req, res) =>
   const user = db.getUserByAnyEmail(email);
 
   // Same answer either way: the budget must not reveal which e-mails exist.
-  if (user && !discordOnlyMail(user.email) && mailBudget(user.email)) {
+  if (user && !isDiscordKey(user.email) && mailBudget(user.email)) {
     const targetEmail = user.contact_email || user.email;
     const code = generate6();
     const exp  = Date.now() + 15 * 60 * 1000;

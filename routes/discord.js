@@ -4,7 +4,7 @@ const express = require('express');
 const db = require('../db');
 const { DEBUG_CODES } = require('../lib/config');
 const { maskEmail } = require('../lib/util');
-const { safeEqual, normEmail, isDiscordBot, discordAccountPayload, codeLocked, noteCodeGuessFail, mailBudget } = require('../lib/auth');
+const { safeEqual, normEmail, isDiscordBot, discordAccountPayload, codeLocked, noteCodeGuessFail, mailBudget, legacyAuthOpen, isDiscordKey, userByHandle } = require('../lib/auth');
 const { sendMail, generate6 } = require('../lib/mail');
 const { discordBotLimiter } = require('../lib/limiters');
 
@@ -13,9 +13,8 @@ const router = express.Router();
 // Read-only lookup for the bot's /lookup.
 router.get('/api/discord/lookup', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
-  const email = normEmail(req.query.email);
-  if (!email) return res.status(400).json({ error: 'Missing email' });
-  const found = db.getUserByAnyEmail(email);
+  if (!req.query.email) return res.status(400).json({ error: 'Missing email' });
+  const found = userByHandle(String(req.query.email)); // e-mail, Discord id or mention
   if (!found) return res.status(404).json({ error: 'Not found' });
   res.json(discordAccountPayload(found));
 });
@@ -27,8 +26,10 @@ router.post('/api/discord/link-request', discordBotLimiter, async (req, res) => 
   const discordId = String(req.body?.discord_id || '');
   const email = normEmail(req.body?.email);
   if (!discordId || !email) return res.status(400).json({ error: 'Missing fields' });
+  // Accounts are born linked from a Discord sign-in; old e-mail accounts link from the launcher or the site now. This route retires with the password window.
+  if (!legacyAuthOpen()) return res.status(410).json({ error: 'Привязка по коду с почты отключена' });
   const user = db.getUserByAnyEmail(email);
-  if (!user) return res.status(404).json({ error: 'Not found' });
+  if (!user || isDiscordKey(user.email)) return res.status(404).json({ error: 'Not found' });
   if (codeLocked(user.email) || !mailBudget(user.email)) return res.status(429).json({ error: 'Too many attempts, try later' });
   const code = generate6();
   db.upsertLinkCode(discordId, user.email, code, Date.now() + DISCORD_LINK_CODE_MS);
@@ -52,6 +53,7 @@ router.post('/api/discord/link-confirm', discordBotLimiter, (req, res) => {
   const discordId = String(req.body?.discord_id || '');
   const code = String(req.body?.code || '');
   if (!discordId || !code) return res.status(400).json({ error: 'Missing fields' });
+  if (!legacyAuthOpen()) return res.status(410).json({ error: 'Привязка по коду с почты отключена' });
   const pending = db.getLinkCode(discordId);
   if (!pending) return res.status(400).json({ error: 'No link requested' });
   if (Date.now() > pending.expires_at) return res.status(400).json({ error: 'Code expired' });
@@ -110,6 +112,8 @@ router.post('/api/discord/unlink', discordBotLimiter, (req, res) => {
   if (!isDiscordBot(req)) return res.status(403).json({ error: 'Forbidden' });
   const discordId = String(req.body?.discord_id || '');
   if (!discordId) return res.status(400).json({ error: 'Missing discord_id' });
+  // The link IS the sign-in of a Discord-born account: unlinking it would orphan the account.
+  if (isDiscordKey(db.getEmailByDiscordId(discordId) ?? '')) return res.status(409).json({ error: 'Этот аккаунт создан через Discord, отвязать нельзя' });
   db.deleteDiscordLink(discordId);
   res.json({ success: true });
 });
