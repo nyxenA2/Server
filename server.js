@@ -6,7 +6,7 @@ const helmet = require('helmet').default; // .default: same function, and what i
 const cors = require('cors');
 const db = require('./db');
 db.init();
-const { PORT, HOST } = require('./lib/config');
+const { PORT, HOST, PUBLIC_API } = require('./lib/config');
 const { isDiscordBot, requireAuth } = require('./lib/auth');
 const { globalLimiter } = require('./lib/limiters');
 const { catalog, startSteamPrefetch } = require('./lib/catalog');
@@ -18,16 +18,23 @@ app.disable('x-powered-by');
 
 const CORS_ALLOWLIST = (process.env.CORS_ORIGINS || '')
   .split(',').map(s => s.trim()).filter(Boolean);
+// Server-hosted pages (e.g. /api/auth/discord/confirm) POST back to the API from its own origin.
+CORS_ALLOWLIST.push(new URL(PUBLIC_API).origin);
 const CORS_PATTERNS = [
   /^tauri:\/\//,
   /^https?:\/\/tauri\.localhost(?::\d+)?$/,
   /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/,
 ];
 function corsOrigin(origin, cb) {
-  if (!origin || CORS_ALLOWLIST.includes(origin) || CORS_PATTERNS.some((re) => re.test(origin))) return cb(null, true);
+  // Chromium/Edge send "Origin: null" on form posts under Referrer-Policy: no-referrer.
+  if (!origin || origin === 'null' || origin === 'undefined' || CORS_ALLOWLIST.includes(origin) || CORS_PATTERNS.some((re) => re.test(origin))) return cb(null, true);
   return cb(new Error('Not allowed by CORS'));
 }
-app.use(cors({ origin: corsOrigin }));
+// The confirm page is a server-hosted HTML form POST, not cross-origin AJAX.
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/auth/discord/confirm')) return next();
+  cors({ origin: corsOrigin })(req, res, next);
+});
 // Blocked origins get a clean 403, not Express's bare 500.
 app.use((err, req, res, next) => {
   if (err && err.message === 'Not allowed by CORS') return res.status(403).json({ error: 'Forbidden' });
