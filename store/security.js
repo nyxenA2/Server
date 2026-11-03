@@ -16,6 +16,7 @@ module.exports = (db) => {
   function noteLoginFail(key, max = 8, windowMs = 15 * 60 * 1000) {
     const now = Date.now();
     const r = stmtGetLoginFail.get(key);
+    if (r && r.count === 0 && r.until > now) return; // already locked: a failure must not reopen the guesses
     let count = r && r.until > now ? r.count + 1 : 1;
     const until = now + windowMs;
     if (count >= max) count = 0;

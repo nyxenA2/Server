@@ -15,6 +15,8 @@ const router = express.Router();
 const PUBLIC_STORAGE_PREFIXES = [
   '/steamtools.zip',
 ];
+// Signed-in (any tier) downloads of launcher tooling: emulator and EOS layer zips, Steam core. Anything else under storage/ is refused.
+const AUTH_STORAGE_PREFIXES = ['/novaemu/', '/novaeos/', '/steam.zip'];
 // Large data lives outside the repo: set STORAGE_DIR.
 
 // depotId -> Set<appId>: a token for one game can't pull another's depot. Set, since depots are shared across games.
@@ -98,6 +100,37 @@ function chargeActivation(user, appId) {
   return null;
 }
 
+// Online addons spend no slot of their own: only for a game this account activated or rents, else one MAX plan mirrors them all.
+const ownsApp = (user, appId) => hasRental(user, String(appId)) || db.hasUserActivation(user.email, String(appId));
+
+// A JWT plus device secret lifted from one PC works from any PC: cap the networks (IPv4 /24, IPv6 /48) one account downloads gated files from per day.
+// shortcut: in memory, a restart forgets the day; fine for a sharing brake, move to the db if it ever needs to be exact.
+const NET_LIMIT = 4;
+const NET_WINDOW_MS = 24 * 60 * 60 * 1000;
+const netsByEmail = new Map(); // email -> Map<net, last seen>
+function netOf(ip) {
+  const v4 = String(ip).replace(/^::ffff:/i, '');
+  return v4.includes(':') ? v4.split(':').slice(0, 3).join(':') : v4.split('.').slice(0, 3).join('.');
+}
+function tooManyNetworks(email, ip) {
+  const now = Date.now();
+  const net = netOf(ip);
+  const nets = netsByEmail.get(email) ?? new Map();
+  for (const [k, t] of nets) if (now - t > NET_WINDOW_MS) nets.delete(k);
+  if (!nets.has(net) && nets.size >= NET_LIMIT) return true;
+  nets.set(net, now);
+  netsByEmail.set(email, nets);
+  return false;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [email, nets] of netsByEmail) {
+    for (const [k, t] of nets) if (now - t > NET_WINDOW_MS) nets.delete(k);
+    if (!nets.size) netsByEmail.delete(email);
+  }
+}, 60 * 60 * 1000).unref();
+const NETS_ERROR = { error: 'Account used from too many networks today' };
+
 function fileGate(req, res, next) {
   const p = normalizedPath(req);
   if (p === null) return res.status(400).json({ error: 'Malformed path' });
@@ -110,6 +143,8 @@ function fileGate(req, res, next) {
   // Default-deny: only explicitly public files skip auth.
   if (!isLua && !isManifest && !isOnline) {
     if (PUBLIC_STORAGE_PREFIXES.some(prefix => p.startsWith(prefix))) return next();
+    // Default-deny: a stray dump or script under storage/ must not reach every free account.
+    if (!AUTH_STORAGE_PREFIXES.some(prefix => p.startsWith(prefix))) return res.status(403).json({ error: 'Forbidden' });
     const user = requireAuth(req, res);
     if (!user) return;
     return requireDevice(req, res, user, false) ? next() : undefined;
@@ -144,6 +179,9 @@ function fileGate(req, res, next) {
     const user = db.getUserByEmail(normEmail(email));
     if (!user || !userCanDownloadApp(user, appId))
       return res.status(403).json({ error: 'Insufficient tier for this game' });
+    if (tooManyNetworks(user.email, req.ip)) return res.status(429).json(NETS_ERROR);
+    if (isOnline && !ownsApp(user, appId))
+      return res.status(403).json({ error: 'Activate the game first' });
     const over = isLua && chargeActivation(user, appId);
     if (over) return res.status(403).json(over);
 
@@ -163,6 +201,9 @@ function fileGate(req, res, next) {
     return res.status(403).json({ error: 'Unknown file' });
   if (!userCanDownloadApp(user, appId))
     return res.status(403).json({ error: 'Insufficient tier for this game' });
+  if (tooManyNetworks(user.email, req.ip)) return res.status(429).json(NETS_ERROR);
+  if (isOnline && !ownsApp(user, appId))
+    return res.status(403).json({ error: 'Activate the game first' });
   const over = isLua && chargeActivation(user, appId);
   if (over) return res.status(403).json(over);
   rewriteOnlineUrlForExclusive(req, isOnline, appId);
@@ -183,3 +224,5 @@ router.use('/files',    fileGate, serveStorage);
 router.use('/download', fileGate, serveStorage);
 
 module.exports = router;
+module.exports.ownsApp = ownsApp;
+module.exports.netOf = netOf;

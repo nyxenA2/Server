@@ -100,8 +100,8 @@ router.use('/releases', express.static(releasesDir, staticOptions));
 
 // Numeric dotted compare (1.2.10 > 1.2.9).
 function isNewerVersion(latest, current) {
-  const a = String(latest).split('.').map(Number);
-  const b = String(current).split('.').map(Number);
+  const a = String(latest).split('.').map((x) => parseInt(x, 10) || 0); // "3-beta" counts as 3
+  const b = String(current).split('.').map((x) => parseInt(x, 10) || 0);
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
     const x = a[i] || 0;
     const y = b[i] || 0;

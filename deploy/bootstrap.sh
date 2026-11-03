@@ -11,7 +11,7 @@ DIR=/root/nova-server
 IP=$(curl -fsS4 https://api.ipify.org)
 
 apt-get update -qq
-apt-get install -y -qq curl ca-certificates rsync nginx coturn certbot python3-certbot-nginx build-essential python3 sqlite3 ufw p7zip-full >/dev/null
+apt-get install -y -qq curl ca-certificates rsync nginx coturn certbot python3-certbot-nginx build-essential python3 sqlite3 ufw p7zip-full fail2ban >/dev/null
 command -v node >/dev/null && node -v | grep -q '^v22' || { curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null 2>&1; apt-get install -y -qq nodejs >/dev/null; }
 command -v pm2 >/dev/null || npm i -g pm2 >/dev/null 2>&1
 
@@ -85,6 +85,7 @@ ufw allow 3478/udp >/dev/null; ufw allow 3478/tcp >/dev/null
 ufw allow 27961/udp >/dev/null
 ufw allow 49152:51151/udp >/dev/null
 ufw --force enable >/dev/null
+systemctl enable --now fail2ban >/dev/null 2>&1 || true # sshd brute-force bans (defaults); SSH key-only login is the owner's call
 
 sleep 2
 echo "health: $(curl -s -m 5 http://127.0.0.1:4000/api/health)"

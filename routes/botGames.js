@@ -6,6 +6,7 @@ const fs = require('fs');
 const { pipeline } = require('stream/promises');
 const path = require('path');
 const { execFile } = require('child_process');
+const { Transform } = require('stream');
 const { promisify } = require('util');
 const { ROOT } = require('../lib/config');
 const { reloadGamesNow } = require('../lib/catalog');
@@ -27,11 +28,20 @@ const h = (fn) => async (req, res) => {
   try { await fn(req, res); } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 };
 
+// Hard caps: nginx lets 4 GB through, the app must not trust that alone.
+const MAX_BODY = 4 * 1024 ** 3;
+const MAX_UNPACKED = (Number(process.env.BOT_MAX_UNPACKED_GB) || 30) * 1024 ** 3;
+const MAX_ENTRIES = 200_000;
+const capBytes = (max) => {
+  let n = 0;
+  return new Transform({ transform(chunk, _enc, cb) { n += chunk.length; cb(n > max ? fail(413, 'Файл больше лимита') : null, chunk); } });
+};
+
 // Request body straight to disk (archives are far bigger than the RAM); a half-written or empty file is removed.
 async function saveBody(req, file) {
-  const tmp = `${file}.part`;
+  const tmp = `${file}.${process.pid}.${Date.now()}.part`; // unique: two parallel PUTs of one name must not mix
   try {
-    await pipeline(req, fs.createWriteStream(tmp));
+    await pipeline(req, capBytes(MAX_BODY), fs.createWriteStream(tmp));
     if (!fs.statSync(tmp).size) throw fail(400, 'Пустой файл');
     fs.renameSync(tmp, file);
   } catch (e) {
@@ -192,6 +202,15 @@ router.put('/api/bot-admin/games/content/:id/file', h(async (req, res) => {
   res.json({ success: true });
 }));
 
+// Any symlink, or a file with other hard links, anywhere under dir.
+function hasLinks(dir) {
+  for (const e of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    const st = fs.lstatSync(path.join(e.parentPath, e.name));
+    if (st.isSymbolicLink() || (st.isFile() && st.nlink > 1)) return true;
+  }
+  return false;
+}
+
 // One archive is unpacked as-is (Game Adder rule), else the files are saved flat. Replaces old content (backups/content/), sets online.
 router.post('/api/bot-admin/games/content/:id/commit', h(async (req, res) => {
   const id = appIdOf(req.params.id);
@@ -205,8 +224,21 @@ router.post('/api/bot-admin/games/content/:id/commit', h(async (req, res) => {
     fs.mkdirSync(out);
     const names = fs.readdirSync(staging).filter((n) => n !== 'out');
     const archive = names.length === 1 && /\.(zip|rar|7z)$/i.test(names[0]);
-    if (archive) await run('7z', ['x', '-y', '-bd', `-o${out}`, path.join(staging, names[0])], { maxBuffer: 64 * 1024 * 1024 });
+    // Dummy -p: an encrypted archive fails instead of waiting on a password prompt.
+    // Links refused before unpacking too: p7zip writes `lnk/x` through a `lnk` symlink from the same archive.
+    if (archive) {
+      const { stdout } = await run('7z', ['l', '-slt', '-pnova-no-password', path.join(staging, names[0])], { maxBuffer: 64 * 1024 * 1024 });
+      if (/^Attributes = .*\bl[rwx-]{9}/m.test(stdout) || /^(?:Symbolic|Hard) ?Link = \S/im.test(stdout))
+        throw fail(400, 'В архиве есть ссылки (symlink/hardlink) — такое не принимаем.');
+      // Zip bomb: declared sizes and entry count come from the same listing, checked before anything is written.
+      const sizes = [...stdout.matchAll(/^Size = (\d+)$/gm)].map((m) => Number(m[1]));
+      if (sizes.length > MAX_ENTRIES || sizes.reduce((a, b) => a + b, 0) > MAX_UNPACKED)
+        throw fail(400, `Архив распаковывается больше чем в ${Math.round(MAX_UNPACKED / 1024 ** 3)} ГБ или содержит слишком много файлов.`);
+    }
+    if (archive) await run('7z', ['x', '-y', '-bd', '-pnova-no-password', `-o${out}`, path.join(staging, names[0])], { maxBuffer: 64 * 1024 * 1024 });
     else for (const n of names) fs.renameSync(path.join(staging, n), path.join(out, n));
+    // Third-party archives, server runs as root: a symlink would write outside storage/ or serve host files via X-Accel.
+    if (hasLinks(out)) throw fail(400, 'В архиве есть ссылки (symlink/hardlink) — такое не принимаем.');
     const files = await countFiles(out);
     if (!files) throw fail(400, 'Пусто — ни одного файла.');
 

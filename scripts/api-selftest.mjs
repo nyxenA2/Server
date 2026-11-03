@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -419,7 +420,9 @@ try {
   assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { 'x-hwid': 'other' } })).status, 403); ok('wrong device refused');
   const un = (await reg('apitest-u@selftest.local', 'pass12345', 'hw-u')).body.token;
   assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: un, headers: { 'x-hwid': 'hw-u' } })).status, 403); ok('an unverified account gets no activation');
-  assert.equal((await call('GET', `/storage/secret.txt`)).status, 401); ok('everything else under storage needs a login');
+  assert.equal((await call('GET', `/storage/secret.txt`)).status, 403); ok('an unlisted storage path is refused to anonymous callers');
+  assert.equal((await call('GET', `/storage/secret.txt`, { token: free, headers: { 'x-hwid': 'hw-c' } })).status, 403); ok('and to a signed-in account too (default-deny)');
+  assert.equal((await call('GET', `/storage/novaemu/x.zip`)).status, 401); ok('launcher tooling folders still need a login');
   const dev = { 'x-hwid': 'hw-c' };
   const escaped = await call('GET', `/storage/..%2f..%2fserver.js`, { token: free, headers: dev });
   assert.ok(!escaped.text.includes('require('), 'a path left the storage root'); ok('traversal cannot leave the storage root');
@@ -434,7 +437,11 @@ try {
   assert.equal((await call('GET', direct, { token: free, headers: dev })).status, 403); ok('FREE cannot fetch exclusive/ directly');
   assert.equal((await call('GET', dotted, { token: free, headers: dev })).status, 403); ok('nor through a ..-path into exclusive/');
   await call('POST', '/api/bot-admin/user/tier', { headers: BOT, body: { email: 'apitest-c@selftest.local', tier: 'MAX', days: 30 } });
-  assert.equal((await call('GET', viaOnline, { token: free, headers: dev })).text, 'EXCL'); ok('MAX gets them through /Online/');
+  assert.equal((await call('GET', viaOnline, { token: free, headers: dev })).body.error, 'Activate the game first'); ok('MAX gets no addon files before activating the game');
+  fs.mkdirSync(path.join(STORAGE, 'lua'), { recursive: true });
+  fs.writeFileSync(path.join(STORAGE, 'lua', `${exclusiveId}.lua`), `addappid(${exclusiveId})`);
+  assert.equal((await call('GET', `/storage/lua/${exclusiveId}.lua`, { token: free, headers: dev })).status, 200);
+  assert.equal((await call('GET', viaOnline, { token: free, headers: dev })).text, 'EXCL'); ok('MAX gets them through /Online/ once activated');
   assert.equal((await call('GET', direct, { token: free, headers: dev })).status, 403); ok('exclusive/ stays closed even for MAX (only /Online/ maps to it)');
   const dt = (await call('POST', '/api/download-token', { token: free, body: { appId }, headers: { 'x-hwid': 'hw-c' } })).body.dt;
   assert.ok(dt); ok('download token');
@@ -444,6 +451,41 @@ try {
   fs.mkdirSync(path.join(STORAGE, 'Online', appId, 'sub'), { recursive: true });
   fs.writeFileSync(path.join(STORAGE, 'Online', appId, 'a.dll'), 'a'); fs.writeFileSync(path.join(STORAGE, 'Online', appId, 'sub', 'b.dll'), 'b');
   assert.deepEqual((await call('GET', `/api/online-files/${appId}`, { token: free, headers: { 'x-hwid': 'hw-c' } })).body.files.sort(), ['a.dll', path.join('sub', 'b.dll')].sort()); ok('online file listing');
+
+  section('security fixes 2026-11-02');
+  // Each call its own address: codeLimiter (8 per 15 min per IP) must not mask the per-account budgets.
+  let ipN = 0;
+  const fresh = () => ({ 'x-forwarded-for': `10.77.${++ipN}.1` });
+  await new Promise((resolve) => {
+    const s = net.connect(PORT, '127.0.0.1', () => s.end('GET // HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'));
+    s.on('close', resolve); s.on('error', resolve);
+  });
+  await sleep(300);
+  assert.equal((await call('GET', '/api/health')).body?.ok, true); ok('a bad WebSocket request-target does not crash the server');
+
+  const M = (await call('POST', '/api/register', { headers: fresh(), body: { email: 'apitest-m@selftest.local', password: 'pass12345', hwid: 'hw-m' } })).body.token;
+  assert.equal((await call('POST', '/api/send-verify-email', { token: M, headers: fresh(), body: { new_email: 'apitest-a@selftest.local' } })).status, 409); ok('a mailbox verified on another account is refused');
+  assert.equal((await call('POST', '/api/send-verify-email', { token: M, headers: fresh(), body: { new_email: 'apitest-a+x@selftest.local' } })).status, 409); ok('nor through a +tag alias');
+
+  const R = 'apitest-r@selftest.local';
+  await call('POST', '/api/register', { headers: fresh(), body: { email: R, password: 'pass12345', hwid: 'hw-r' } });
+  for (let round = 0; round < 2; round++) {
+    await call('POST', '/api/forgot-password', { headers: fresh(), body: { email: R } });
+    for (let i = 0; i < 5; i++) await call('POST', '/api/reset-password', { headers: fresh(), body: { email: R, code: '000000', new_password: 'newpass123' } });
+  }
+  await call('POST', '/api/forgot-password', { headers: fresh(), body: { email: R } });
+  const rLockCode = (await codeFrom(/\[RESET CODE\] apitest-r@selftest\.local \(→ [^)]+\) → (\d{6})/g))[1];
+  assert.equal((await call('POST', '/api/reset-password', { headers: fresh(), body: { email: R, code: rLockCode, new_password: 'newpass123' } })).status, 429); ok('a fresh code does not refill the hourly guess budget');
+  for (let i = 0; i < 5; i++) await call('POST', '/api/forgot-password', { headers: fresh(), body: { email: R } });
+  const mailed = [...log.matchAll(/\[RESET CODE\] apitest-r@selftest\.local/g)].length;
+  assert.ok(mailed <= 6, `mailed ${mailed} codes`); ok('at most 6 codes mailed to one account per hour');
+
+  const statuses = [];
+  for (let i = 0; i < 6; i++) statuses.push((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { ...dev, ...fresh() } })).status);
+  assert.ok(statuses.includes(429) && statuses[0] === 200, statuses.join()); ok('gated files from too many networks per day are refused');
+
+  assert.equal((await call('GET', '/api/auth/discord/confirm?c=' + 'a'.repeat(48))).status, 400); ok('Discord launcher confirm needs a live id');
+  assert.equal((await call('POST', '/api/auth/discord/poll', { body: { l: 'b'.repeat(32), hwid: 'hw-x' } })).status, 202); ok('poll stays pending without a confirmed login');
 
   console.log(`\napi selftest: OK (${n} checks)`);
 } catch (e) {

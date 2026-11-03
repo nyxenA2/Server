@@ -16,8 +16,9 @@ router.post('/api/admin/add-key', adminLimiter, (req, res) => {
   const validTypes = ['tier_upgrade', 'plus_one', 'reset_cooldown', 'multi_use', 'sapphires'];
   if (!validTypes.includes(type))
     return res.status(400).json({ error: `Invalid type. Valid: ${validTypes.join(', ')}` });
-  if (type === 'tier_upgrade' && !tier)
-    return res.status(400).json({ error: 'tier required for tier_upgrade' });
+  // STAFF never expires: a key must not be able to hand it out.
+  if (type === 'tier_upgrade' && !['VIP', 'PRO', 'MAX'].includes(String(tier).toUpperCase()))
+    return res.status(400).json({ error: 'tier must be VIP, PRO or MAX for tier_upgrade' });
   if (type === 'multi_use' && !reward_type)
     return res.status(400).json({ error: 'reward_type required for multi_use' });
   // "cycles" is the amount for type 'sapphires'.

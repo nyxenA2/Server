@@ -28,8 +28,11 @@ const tickets = new Map();
 // Launcher logins by the launcher's own id: { email } once Discord confirmed, { error } if it failed.
 const launcherLogins = new Map();
 const LAUNCHER_MS = 10 * 60 * 1000;
+// Discord done, waiting for the user to confirm the launcher code: confirm id -> { l, email, exp }.
+// Without this step a /start?l=<attacker's id> link clicked by a victim handed the attacker's launcher the victim's session.
+const launcherConfirms = new Map();
 setInterval(() => {
-  for (const m of [tickets, launcherLogins]) for (const [k, v] of m) if (v.exp < Date.now()) m.delete(k);
+  for (const m of [tickets, launcherLogins, launcherConfirms]) for (const [k, v] of m) if (v.exp < Date.now()) m.delete(k);
 }, 60 * 1000).unref();
 const LOGIN_ID_RE = /^[a-f0-9]{32}$/;
 
@@ -81,7 +84,8 @@ async function accountFor(me) {
   const canon = canonEmail(email);
   const existing = db.getUserByEmail(email) ?? db.getAllUsers().find((u) => canonEmail(u.email) === canon);
   if (existing) {
-    if (existing.email_verified !== 1) throw new Error('Email taken');
+    // email_verified covers the contact e-mail when there is one: it must be this very mailbox, else the account may be a squatter's.
+    if (existing.email_verified !== 1 || canonEmail(existing.contact_email || existing.email) !== canon) throw new Error('Email taken');
     db.upsertDiscordLink(me.id, existing.email);
     return existing;
   }
@@ -109,8 +113,9 @@ router.get('/api/auth/discord/callback', authLimiter, async (req, res) => {
     const user = await accountFor(await discordProfile(code));
     if (!user) throw new Error('Account not found');
     if (launcherId) {
-      launcherLogins.set(launcherId, { email: user.email, exp: Date.now() + LAUNCHER_MS });
-      return toSite(res, { launcher: '1' });
+      const c = crypto.randomBytes(24).toString('hex');
+      launcherConfirms.set(c, { l: launcherId, email: user.email, exp: Date.now() + LAUNCHER_MS });
+      return res.redirect(`/api/auth/discord/confirm?c=${c}`);
     }
     db.noteAccountIp(user.email, req.ip);
     const token = jwt.sign({ email: user.email, scope: 'web', tv: user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
@@ -126,6 +131,33 @@ router.get('/api/auth/discord/callback', authLimiter, async (req, res) => {
     }
     toSite(res, { error });
   }
+});
+
+// Plain server page (helmet CSP: no scripts needed). The code is the start of the launcher's id, shown in the launcher too.
+const confirmPage = (body) => `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nova — вход в лаунчер</title></head>
+<body style="font:16px system-ui,sans-serif;background:#0b0f1a;color:#e6e9f2;display:flex;justify-content:center;padding:48px 16px"><main style="max-width:420px">${body}</main></body></html>`;
+const CONFIRM_RE = /^[a-f0-9]{48}$/;
+
+router.get('/api/auth/discord/confirm', authLimiter, (req, res) => {
+  const c = String(req.query.c ?? '');
+  const entry = CONFIRM_RE.test(c) && launcherConfirms.get(c);
+  if (!entry || entry.exp < Date.now()) return res.status(400).type('html').send(confirmPage('<p>Ссылка устарела. Начни вход в лаунчере заново.</p>'));
+  res.type('html').send(confirmPage(`<h2>Вход в Nova Launcher</h2>
+<p>Код этого входа:</p><p style="font:600 32px monospace;letter-spacing:4px">${entry.l.slice(0, 6).toUpperCase()}</p>
+<p>Подтверждай, только если <b>ты сам</b> нажал «Войти через Discord» в лаунчере и там показан этот же код.</p>
+<p style="color:#f59e0b">Если ссылку тебе кто-то прислал — закрой страницу: подтверждение отдаст ему твой аккаунт.</p>
+<form method="post" action="/api/auth/discord/confirm"><input type="hidden" name="c" value="${c}">
+<button style="padding:10px 24px;border:0;border-radius:999px;background:#1e5fd9;color:#fff;font-weight:600;cursor:pointer">Это я, войти</button></form>`));
+});
+
+router.post('/api/auth/discord/confirm', authLimiter, express.urlencoded({ extended: false, limit: '1kb' }), (req, res) => {
+  const c = String(req.body?.c ?? '');
+  const entry = CONFIRM_RE.test(c) && launcherConfirms.get(c);
+  launcherConfirms.delete(c);
+  if (!entry || entry.exp < Date.now()) return res.status(400).type('html').send(confirmPage('<p>Ссылка устарела. Начни вход в лаунчере заново.</p>'));
+  launcherLogins.set(entry.l, { email: entry.email, exp: Date.now() + LAUNCHER_MS });
+  // A page, not a redirect to the site: Chrome applies helmet's form-action 'self' to redirects after a form post.
+  res.type('html').send(confirmPage('<h2>Готово</h2><p>Вернись в лаунчер — вход завершится сам. Эту вкладку можно закрыть.</p>'));
 });
 
 // Launcher polls with its id and the usual login fields (hwid, device_*): 202 until Discord confirmed, then the same checks as /api/login.

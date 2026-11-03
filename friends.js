@@ -172,6 +172,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     if (existing?.status === 'accepted') return res.status(409).json({ error: 'Уже в друзьях' });
     if (existing && existing.requested_by === me) return res.json({ success: true, status: 'pending' });
     if (existing) { // they already asked us: asking back is accepting
+      if (friendsOf(me).length >= MAX_FRIENDS || friendsOf(to).length >= MAX_FRIENDS) return res.status(400).json({ error: `Максимум ${MAX_FRIENDS} друзей` });
       db.acceptFriendship(me, to);
       send(to, { type: 'friends' });
       return res.json({ success: true, status: 'accepted' });
@@ -195,7 +196,7 @@ module.exports = function mountFriends(app, { db, requireAuth }) {
     const f = db.getFriendship(me, from);
     if (!f || f.status !== 'pending' || f.requested_by !== from) return res.status(404).json({ error: 'Запрос не найден' });
     if (req.body?.accept) {
-      if (friendsOf(me).length >= MAX_FRIENDS) return res.status(400).json({ error: `Максимум ${MAX_FRIENDS} друзей` });
+      if (friendsOf(me).length >= MAX_FRIENDS || friendsOf(from).length >= MAX_FRIENDS) return res.status(400).json({ error: `Максимум ${MAX_FRIENDS} друзей` });
       db.acceptFriendship(me, from);
     } else {
       db.deleteFriendship(me, from);

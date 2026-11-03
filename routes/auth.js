@@ -8,7 +8,7 @@ const { loginLocked, noteLoginFail, clearLoginFail, noteCodeFail, clearCodeFail 
 const { JWT_SECRET, DEBUG_CODES } = require('../lib/config');
 const { tooLong, EMAIL_RE, isDisposableEmail, canonEmail } = require('../lib/util');
 const {
-  safeEqual, normEmail, requireAuth, freeHwidForClaim,
+  safeEqual, normEmail, requireAuth, freeHwidForClaim, codeLocked, noteCodeGuessFail, mailBudget,
   MAX_DEVICES, DEVICE_SECRET_RE, deviceIdOf, deviceName, devicesView, deviceSwapAvailableAt,
 } = require('../lib/auth');
 const { sendMail, generate6 } = require('../lib/mail');
@@ -47,6 +47,15 @@ function deviceClaims(req, res, email) {
   return { did };
 }
 
+// One mailbox verifies one account: else a single inbox mints any number of verified accounts, each with its own quota.
+// A verified account's mailbox is its contact e-mail, else its login. shortcut: linear scan like signupFields, add a Map past ~100k accounts.
+function mailboxTaken(mailbox, exceptEmail) {
+  const canon = canonEmail(mailbox);
+  return db.getAllUsers().some((u) => u.email !== exceptEmail && u.email_verified === 1 && canonEmail(u.contact_email || u.email) === canon);
+}
+
+const canonTaken = (email) => { const c = canonEmail(email); return db.getAllUsers().some((u) => canonEmail(u.email) === c); };
+
 // Accounts made on the website hold this placeholder until the first launcher login binds a PC (see /api/login).
 // Clients can't send it: /api/register rejects any 'unbound:' hwid.
 const WEB_HWID = 'unbound:web:';
@@ -80,7 +89,8 @@ router.post('/api/register', authLimiter, async (req, res) => {
   if (!f) return;
   const { email, password, referral: resolvedReferral } = f;
   const hashedPassword = await bcrypt.hash(password, 10);
-  // Re-check after await: hwid may be claimed meanwhile.
+  // Re-check after await: a parallel sign-up with a gmail alias or this hwid may have won meanwhile.
+  if (canonTaken(email)) return res.status(400).json({ error: 'User exists' });
   if (!freeHwidForClaim(hwid, email))
     return res.status(400).json({ error: 'Hardware already registered' });
   try {
@@ -106,6 +116,7 @@ router.post('/api/web-register', authLimiter, async (req, res) => {
   const f = signupFields(req, res, email && `${WEB_HWID}${email}`);
   if (!f) return;
   const hashedPassword = await bcrypt.hash(f.password, 10);
+  if (canonTaken(f.email)) return res.status(400).json({ error: 'User exists' });
   try {
     db.createUser({ email: f.email, password: hashedPassword, hwid: `${WEB_HWID}${f.email}`, referred_by: f.referral });
     db.noteAccountIp(f.email, req.ip);
@@ -117,6 +128,8 @@ router.post('/api/web-register', authLimiter, async (req, res) => {
   res.json({ token });
 });
 
+const DUMMY_HASH = bcrypt.hashSync('nova-timing-pad', 10);
+
 // Shared password auth for /api/login and /api/web-login: lockout, bcrypt, login_fails per email+IP.
 async function authenticateByEmail(email, password, ip) {
   const failKey = `${email}|${ip}`;
@@ -124,7 +137,9 @@ async function authenticateByEmail(email, password, ip) {
   const anyKey = `${email}|*`;
   if (email && (loginLocked(failKey) || loginLocked(anyKey))) return { error: 'locked' };
   const user = db.getUserByEmail(email);
-  if (!user || !(await bcrypt.compare(password, user.password))) {
+  // Unknown e-mail still pays for one bcrypt compare: no timing oracle for which addresses exist.
+  const hash = user ? user.password : DUMMY_HASH;
+  if (!(await bcrypt.compare(String(password ?? ''), hash)) || !user) {
     if (email) { noteLoginFail(failKey); noteLoginFail(anyKey, 40); }
     return { error: 'invalid' };
   }
@@ -138,6 +153,10 @@ async function authenticateByEmail(email, password, ip) {
 function launcherSession(req, res, user, hwid) {
   const dev = deviceClaims(req, res, user.email);
   if (!dev) return null;
+  // The pre-device login (hwid only) would skip the device limit and the one-active-PC rule: once an account has devices, it must use one.
+  if (!dev.did && db.listDevices(user.email).length) {
+    res.status(403).json({ error: 'Device required' }); return null;
+  }
   // Judged from the live user, after the last await: parallel logins all hold the same stale copy from before bcrypt, and only the first may pay.
   const firstPcLogin = webOnly(db.getUserByEmail(user.email));
   if (!dev.did && user.hwid !== hwid) {
@@ -191,12 +210,13 @@ router.post('/api/forgot-password', codeLimiter, async (req, res) => {
   if (!email) return res.status(400).json({ error: 'Missing email' });
   const user = db.getUserByAnyEmail(email);
 
-  if (user) {
+  // Same answer either way: the budget must not reveal which e-mails exist.
+  if (user && mailBudget(user.email)) {
     const targetEmail = user.contact_email || user.email;
     const code = generate6();
     const exp  = Date.now() + 15 * 60 * 1000;
     db.saveUser({ ...user, reset_code: code, reset_code_exp: exp });
-    // Fresh code, fresh 5-try budget; failures counted per code kind.
+    // Fresh code, fresh 5 tries for it; the hourly account budget (noteCodeGuessFail) is not refilled.
     clearCodeFail(`reset:${user.email}`);
     try {
       await sendMail(
@@ -226,9 +246,11 @@ router.post('/api/reset-password', codeLimiter, async (req, res) => {
   const user = db.getUserByAnyEmail(email);
   if (!user || !user.reset_code)
     return res.status(400).json({ error: 'Reset code not requested' });
+  if (codeLocked(user.email)) return res.status(429).json({ error: 'Too many attempts, try later' });
   if (Date.now() > user.reset_code_exp)
     return res.status(400).json({ error: 'Code expired' });
   if (!safeEqual(user.reset_code, String(code).trim())) {
+    noteCodeGuessFail(user.email);
     if (noteCodeFail(`reset:${user.email}`) >= 5)
       db.saveUser({ ...user, reset_code: null, reset_code_exp: null });
     return res.status(400).json({ error: 'Invalid code' });
@@ -257,6 +279,9 @@ router.post('/api/send-verify-email', codeLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Disposable email' });
   if (user.email_verified === 1 && !new_email)
     return res.status(400).json({ error: 'Email already verified' });
+  if (mailboxTaken(targetEmail, user.email))
+    return res.status(409).json({ error: 'Email already used by another account' });
+  if (!mailBudget(user.email)) return res.status(429).json({ error: 'Too many codes, try later' });
   const code = generate6();
   const exp  = Date.now() + 15 * 60 * 1000;
   db.saveUser({ ...user, verify_code: code, verify_code_exp: exp, pending_email: new_email ? targetEmail : user.pending_email });
@@ -282,14 +307,19 @@ router.post('/api/verify-email', codeLimiter, async (req, res) => {
   if (!code) return res.status(400).json({ error: 'Missing code' });
   if (!user.verify_code)
     return res.status(400).json({ error: 'Verification code not requested' });
+  if (codeLocked(user.email)) return res.status(429).json({ error: 'Too many attempts, try later' });
   if (Date.now() > user.verify_code_exp)
     return res.status(400).json({ error: 'Code expired' });
   if (!safeEqual(user.verify_code, String(code).trim())) {
+    noteCodeGuessFail(user.email);
     if (noteCodeFail(`verify:${user.email}`) >= 5)
       db.saveUser({ ...user, verify_code: null, verify_code_exp: null });
     return res.status(400).json({ error: 'Invalid code' });
   }
   clearCodeFail(`verify:${user.email}`);
+  // Re-checked here: another account may have verified the same mailbox since the code was sent.
+  if (mailboxTaken(user.pending_email || user.contact_email || user.email, user.email))
+    return res.status(409).json({ error: 'Email already used by another account' });
 
   const wasFirstVerification = user.email_verified !== 1;
   const updates = { email_verified: 1, verify_code: null, verify_code_exp: null };
