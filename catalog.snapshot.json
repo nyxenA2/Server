@@ -788,5 +788,6 @@
   {"id":"1990260","name":"Phantom Tentacle","category":"adult","online":false,"depots":[{"id":"1990261","manifest":"378074674521572647"},{"id":"2070370","manifest":"3768191158818919137"}]},
   {"id":"2193070","name":"Returning To Mia","category":"adult","online":false,"depots":[{"id":"2193071","manifest":"6423447294869967739"}]},
   {"id":"2344520","name":"Diablo® IV","category":"unique","online":false,"lobby":true},
-  {"id":"1694960","name":"Furry Feet","category":"standard","online":false}
+  {"id":"1694960","name":"Furry Feet","category":"standard","online":false},
+  {"id":"2651280","name":"Marvel's Spider-Man 2","category":"unique","online":false}
 ]}

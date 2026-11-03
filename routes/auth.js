@@ -16,6 +16,13 @@ const { authLimiter, codeLimiter } = require('../lib/limiters');
 
 const router = express.Router();
 
+// Password accounts are being retired for Discord sign-in (routes/discordAuth.js). Sign-up is closed unless ALLOW_PASSWORD_SIGNUP=1 (self-tests);
+// the old password routes work until LEGACY_AUTH_UNTIL (ISO date, unset = no deadline yet) so e-mail users can link their Discord.
+const legacyUntil = Date.parse(process.env.LEGACY_AUTH_UNTIL || '') || Infinity;
+const noSignup = (_req, res, next) => (process.env.ALLOW_PASSWORD_SIGNUP === '1' ? next() : res.status(410).json({ error: 'Регистрация только через Discord' }));
+const legacyOnly = (_req, res, next) => (Date.now() < legacyUntil ? next() : res.status(410).json({ error: 'Вход по паролю отключён: используй Discord' }));
+const discordOnlyMail = (email) => String(email).toLowerCase().endsWith('@discord.nova');
+
 // Device claims for launchers sending `device_secret` ({} for older ones), or answers the request itself and returns null.
 // A new device past the limit must name `replace_device`, once per DEVICE_SWAP_MS.
 function deviceClaims(req, res, email) {
@@ -81,7 +88,7 @@ function signupFields(req, res, hwid) {
   return { email, password, referral };
 }
 
-router.post('/api/register', authLimiter, async (req, res) => {
+router.post('/api/register', noSignup, authLimiter, async (req, res) => {
   const { hwid } = req.body;
   if (hwid && String(hwid).startsWith('unbound:'))
     return res.status(400).json({ error: 'Invalid hardware id' });
@@ -111,7 +118,7 @@ router.post('/api/register', authLimiter, async (req, res) => {
 
 // Website sign-up: no PC yet, web-scope token. The PC is bound on the first launcher login, where the
 // one-account-per-PC check (freeHwidForClaim) applies as for any unbound account.
-router.post('/api/web-register', authLimiter, async (req, res) => {
+router.post('/api/web-register', noSignup, authLimiter, async (req, res) => {
   const email = normEmail(req.body.email);
   const f = signupFields(req, res, email && `${WEB_HWID}${email}`);
   if (!f) return;
@@ -179,7 +186,7 @@ function launcherSession(req, res, user, hwid) {
   return jwt.sign({ email: user.email, ...(dev.did ? { did: dev.did } : { hwid }), tv: user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d', algorithm: 'HS256' });
 }
 
-router.post('/api/login', authLimiter, async (req, res) => {
+router.post('/api/login', legacyOnly, authLimiter, async (req, res) => {
   const { password, hwid } = req.body;
   const email = normEmail(req.body.email);
   if (tooLong(email, 254) || tooLong(password, 200) || tooLong(hwid, 256))
@@ -192,7 +199,7 @@ router.post('/api/login', authLimiter, async (req, res) => {
 });
 
 // Web login, no hwid; token scope 'web' is rejected by requireAuth() except on the status route.
-router.post('/api/web-login', authLimiter, async (req, res) => {
+router.post('/api/web-login', legacyOnly, authLimiter, async (req, res) => {
   const { password } = req.body;
   const email = normEmail(req.body.email);
   if (!email || !password) return res.status(400).json({ error: 'Missing fields' });
@@ -205,13 +212,13 @@ router.post('/api/web-login', authLimiter, async (req, res) => {
   res.json({ token });
 });
 
-router.post('/api/forgot-password', codeLimiter, async (req, res) => {
+router.post('/api/forgot-password', legacyOnly, codeLimiter, async (req, res) => {
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'Missing email' });
   const user = db.getUserByAnyEmail(email);
 
   // Same answer either way: the budget must not reveal which e-mails exist.
-  if (user && mailBudget(user.email)) {
+  if (user && !discordOnlyMail(user.email) && mailBudget(user.email)) {
     const targetEmail = user.contact_email || user.email;
     const code = generate6();
     const exp  = Date.now() + 15 * 60 * 1000;
@@ -233,7 +240,7 @@ router.post('/api/forgot-password', codeLimiter, async (req, res) => {
   res.json({ success: true });
 });
 
-router.post('/api/reset-password', codeLimiter, async (req, res) => {
+router.post('/api/reset-password', legacyOnly, codeLimiter, async (req, res) => {
   const { code, new_password } = req.body;
   const email = normEmail(req.body.email);
   if (!email || !code || !new_password)
@@ -265,7 +272,7 @@ router.post('/api/reset-password', codeLimiter, async (req, res) => {
   res.json({ success: true });
 });
 
-router.post('/api/send-verify-email', codeLimiter, async (req, res) => {
+router.post('/api/send-verify-email', legacyOnly, codeLimiter, async (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   const { new_email } = req.body;
@@ -300,7 +307,7 @@ router.post('/api/send-verify-email', codeLimiter, async (req, res) => {
   res.json({ success: true });
 });
 
-router.post('/api/verify-email', codeLimiter, async (req, res) => {
+router.post('/api/verify-email', legacyOnly, codeLimiter, async (req, res) => {
   const user = requireAuth(req, res, { allowWeb: true });
   if (!user) return;
   const { code } = req.body;

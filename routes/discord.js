@@ -4,7 +4,7 @@ const express = require('express');
 const db = require('../db');
 const { DEBUG_CODES } = require('../lib/config');
 const { maskEmail } = require('../lib/util');
-const { safeEqual, normEmail, isDiscordBot, discordAccountPayload } = require('../lib/auth');
+const { safeEqual, normEmail, isDiscordBot, discordAccountPayload, codeLocked, noteCodeGuessFail, mailBudget } = require('../lib/auth');
 const { sendMail, generate6 } = require('../lib/mail');
 const { discordBotLimiter } = require('../lib/limiters');
 
@@ -29,6 +29,7 @@ router.post('/api/discord/link-request', discordBotLimiter, async (req, res) => 
   if (!discordId || !email) return res.status(400).json({ error: 'Missing fields' });
   const user = db.getUserByAnyEmail(email);
   if (!user) return res.status(404).json({ error: 'Not found' });
+  if (codeLocked(user.email) || !mailBudget(user.email)) return res.status(429).json({ error: 'Too many attempts, try later' });
   const code = generate6();
   db.upsertLinkCode(discordId, user.email, code, Date.now() + DISCORD_LINK_CODE_MS);
   db.clearCodeFail(`discord:${discordId}`);
@@ -54,8 +55,10 @@ router.post('/api/discord/link-confirm', discordBotLimiter, (req, res) => {
   const pending = db.getLinkCode(discordId);
   if (!pending) return res.status(400).json({ error: 'No link requested' });
   if (Date.now() > pending.expires_at) return res.status(400).json({ error: 'Code expired' });
+  if (codeLocked(pending.email)) return res.status(429).json({ error: 'Too many attempts, try later' });
   // 5 wrong tries burn the code (else 6 digits are guessable).
   if (!safeEqual(pending.code, code)) {
+    noteCodeGuessFail(pending.email);
     if (db.noteCodeFail(`discord:${discordId}`) >= 5) db.deleteLinkCode(discordId);
     return res.status(400).json({ error: 'Invalid code' });
   }

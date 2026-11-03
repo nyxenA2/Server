@@ -4,7 +4,9 @@ const express = require('express');
 const path = require('path');
 const crypto = require('crypto');
 const db = require('../db');
-const { DOWNLOAD_TOKEN_KEY, staticOptions, storagePath, CYCLE_TIME, TIER_LIMITS } = require('../lib/config');
+const fs = require('fs');
+const { embedWatermark } = require('../lib/configSigner');
+const { DOWNLOAD_TOKEN_KEY, WATERMARK_SECRET, staticOptions, storagePath, CYCLE_TIME, TIER_LIMITS } = require('../lib/config');
 const { normEmail, requireAuth, requireDevice, refreshUserStatus } = require('../lib/auth');
 const { catalog, userCanDownloadApp, hasRental } = require('../lib/catalog');
 
@@ -188,6 +190,7 @@ function fileGate(req, res, next) {
     // Burn the nonce only when the request will be served.
     db.markDownloadTokenUsed(nonce, Date.now() + 10 * 60 * 1000);
 
+    req._fileUser = user;
     rewriteOnlineUrlForExclusive(req, isOnline, appId);
     return next();
   }
@@ -206,8 +209,22 @@ function fileGate(req, res, next) {
     return res.status(403).json({ error: 'Activate the game first' });
   const over = isLua && chargeActivation(user, appId);
   if (over) return res.status(403).json(over);
+  req._fileUser = user;
   rewriteOnlineUrlForExclusive(req, isOnline, appId);
   return next();
+}
+
+// Every lua copy carries the account/session it was issued to (leak tracing), so it is never streamed straight from disk.
+function serveLua(req, res, next) {
+  const p = normalizedPath(req);
+  const appId = p && p.startsWith('/lua/') ? appIdForFile(p, { isLua: true, isManifest: false, isOnline: false }) : null;
+  if (appId === null || !req._fileUser) return next();
+  let raw;
+  try { raw = fs.readFileSync(path.join(storagePath, 'lua', `${appId}.lua`), 'utf8'); }
+  catch { return res.status(404).json({ error: 'Not found' }); }
+  const sessionId = String(req._jwt?.did || req._jwt?.hwid || req.get('x-hwid') || 'download-token');
+  const { lua } = embedWatermark(raw, { userId: req._fileUser.email, sessionId, issuedAt: Math.floor(Date.now() / 1000), targetId: appId }, WATERMARK_SECRET);
+  res.set('Cache-Control', 'no-store').type('text/plain; charset=utf-8').send(lua);
 }
 
 // nginx streams via X-Accel-Redirect to STORAGE_ACCEL_PREFIX; unset (local dev) uses express.static.
@@ -219,9 +236,9 @@ function serveStorage(req, res, next) {
   res.set('X-Accel-Redirect', STORAGE_ACCEL_PREFIX.replace(/\/$/, '') + req.path);
   res.end();
 }
-router.use('/storage',  fileGate, serveStorage);
-router.use('/files',    fileGate, serveStorage);
-router.use('/download', fileGate, serveStorage);
+router.use('/storage',  fileGate, serveLua, serveStorage);
+router.use('/files',    fileGate, serveLua, serveStorage);
+router.use('/download', fileGate, serveLua, serveStorage);
 
 module.exports = router;
 module.exports.ownsApp = ownsApp;

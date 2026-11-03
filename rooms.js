@@ -102,7 +102,9 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     }
     if (!nickOf(user.email)) return res.status(400).json({ error: 'Сначала задай ник в профиле' });
     if (rooms.size >= MAX_ROOMS) return res.status(503).json({ error: 'Слишком много комнат' });
-    const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 40) : `${nickOf(user.email)}`;
+    // Markdown/mention characters dropped: the name is posted in the bot's Discord room feed (masked phishing links).
+    const clean = typeof req.body?.name === 'string' ? req.body.name.replace(/[\p{Cc}[\]()*_~`|>#@\\<:]/gu, '').trim().slice(0, 40) : '';
+    const name = clean || `${nickOf(user.email)}`;
     const max = Math.min(Math.max(Number(req.body?.max) || 4, 2), MAX_ROOM_PLAYERS);
     leave(user.email); // one room per account
     const r = { id: crypto.randomBytes(4).toString('hex'), appId, name, host: user.email, max, members: new Set([user.email]), slots: new Map([[user.email, 1]]), mode: 'off', code: '', net: new Map(), createdAt: Date.now() };
@@ -230,7 +232,8 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
     /** @type {{ urls: string | string[], username?: string, credential?: string }[]} */
     const iceServers = [{ urls: `stun:${host}:3478` }];
     const secret = process.env.TURN_SECRET;
-    if (secret) {
+    // Relay creds only for a verified account inside a lobby: otherwise any cheap account gets a UDP relay to anywhere.
+    if (secret && user.email_verified === 1 && roomOf.has(user.email)) {
       const username = `${Math.floor(Date.now() / 1000) + TURN_TTL_S}:${crypto.createHash('sha256').update(user.email).digest('hex').slice(0, 16)}`;
       const credential = crypto.createHmac('sha1', secret).update(username).digest('base64');
       iceServers.push({ urls: [`turn:${host}:3478?transport=udp`, `turn:${host}:3478?transport=tcp`], username, credential });
@@ -272,7 +275,10 @@ module.exports = function mountRooms(app, { requireAuth, isDiscordBot, db, frien
   /** @param {import('http').Server} server */
   function attachRelay(server) {
     server.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url, 'http://local');
+      // Pre-auth: a reset socket or a bad request-target (`GET //`) must not reach uncaughtException (process.exit).
+      socket.on('error', () => {});
+      let url;
+      try { url = new URL(req.url ?? '', 'http://local'); } catch { return socket.destroy(); }
       if (url.pathname !== '/api/rooms/relay') return socket.destroy();
       const auth = userFromBearer(req.headers.authorization);
       const r = auth && rooms.get(url.searchParams.get('room') || '');

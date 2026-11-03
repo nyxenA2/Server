@@ -9,6 +9,7 @@ const { requireAuth, requireDevice, freshUser } = require('../lib/auth');
 const { downloadTokenLimiter, gameLookupLimiter, gameRequestLimiter } = require('../lib/limiters');
 const { lookup, addGame } = require('../lib/mhImport');
 const { catalog, userCanDownloadApp, withDescs } = require('../lib/catalog');
+const { ownsApp } = require('./files');
 
 const router = express.Router();
 
@@ -135,6 +136,8 @@ router.get('/api/online-files/:appId', async (req, res) => {
     return res.status(400).json({ error: 'Invalid appId' });
   if (!userCanDownloadApp(user, appId))
     return res.status(403).json({ error: 'Insufficient tier for this game' });
+  if (!ownsApp(user, appId))
+    return res.status(403).json({ error: 'Activate the game first' });
   // Serve from STORAGE_DIR; exclusive addon files live in storage/exclusive/.
   const onlineDir = catalog.EXCLUSIVE_IDS.has(String(appId))
     ? path.join(storagePath, 'exclusive', appId)

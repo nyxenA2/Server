@@ -19,7 +19,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function start() {
   const p = spawn(process.execPath, ['server.js'], {
     cwd: SERVER_DIR,
-    env: { ...process.env, PORT, HOST: '127.0.0.1', GRIM_DB_PATH: DBP, MANIFEST_DIR: os.tmpdir() + '/nova-manifest-' + process.pid, ADMIN_SECRET: 'adminsecret', ADMIN_IPS: '', RELAY_PORT: 0, TURN_SECRET: 'testsecret', DISCORD_BOT_SECRET: 'botsecret', DEBUG_CODES: '1', ROOMS_SNAPSHOT_MS: '200' },
+    env: { ...process.env, ALLOW_PASSWORD_SIGNUP: '1', PORT, HOST: '127.0.0.1', GRIM_DB_PATH: DBP, MANIFEST_DIR: os.tmpdir() + '/nova-manifest-' + process.pid, ADMIN_SECRET: 'adminsecret', ADMIN_IPS: '', RELAY_PORT: 0, TURN_SECRET: 'testsecret', DISCORD_BOT_SECRET: 'botsecret', DEBUG_CODES: '1', ROOMS_SNAPSHOT_MS: '200' },
   });
   p.stdout.on('data', (d) => (log += d));
   p.stderr.on('data', (d) => (log += d));

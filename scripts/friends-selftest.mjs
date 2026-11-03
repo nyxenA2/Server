@@ -15,7 +15,7 @@ const DBP = path.join(os.tmpdir(), `nova-friends-selftest-${process.pid}.db`);
 const PORT = 3999, RELAY = 27999, B = `http://127.0.0.1:${PORT}`;
 const srv = spawn(process.execPath, ['server.js'], {
   cwd: SERVER_DIR,
-  env: { ...process.env, PORT, HOST: '127.0.0.1', GRIM_DB_PATH: DBP, RELAY_PORT: RELAY, RELAY_BIND: '127.0.0.1', RELAY_PUBLIC_HOST: '127.0.0.1' },
+  env: { ...process.env, ALLOW_PASSWORD_SIGNUP: '1', PORT, HOST: '127.0.0.1', GRIM_DB_PATH: DBP, RELAY_PORT: RELAY, RELAY_BIND: '127.0.0.1', RELAY_PUBLIC_HOST: '127.0.0.1' },
 });
 let log = '';
 srv.stdout.on('data', (d) => (log += d));

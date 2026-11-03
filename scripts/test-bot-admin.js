@@ -8,7 +8,7 @@ const { spawn } = require('child_process');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'botadmin-'));
 const env = {
-  ...process.env,
+  ...process.env, ALLOW_PASSWORD_SIGNUP: '1',
   GRIM_DB_PATH: path.join(dir, 'test.db'),
   PORT: '4917', HOST: '127.0.0.1',
   JWT_SECRET: 'x'.repeat(40),

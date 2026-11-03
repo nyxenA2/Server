@@ -16,7 +16,7 @@ const exclusiveGames = createRequire(import.meta.url)('../lib/gamesStore.js').re
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-api-selftest-'));
 const STORAGE = path.join(tmp, 'storage');
 const PORT = 3993, B = `http://127.0.0.1:${PORT}`;
-const SECRETS = { ADMIN_SECRET: 'selftest-admin-secret', DISCORD_BOT_SECRET: 'selftest-discord-secret', BOT_ADMIN_SECRET: 'selftest-bot-admin-secret-0123456789abcdef' };
+const SECRETS = { ALLOW_PASSWORD_SIGNUP: '1',  ADMIN_SECRET: 'selftest-admin-secret', DISCORD_BOT_SECRET: 'selftest-discord-secret', BOT_ADMIN_SECRET: 'selftest-bot-admin-secret-0123456789abcdef' };
 const ADMIN = { 'x-admin-secret': SECRETS.ADMIN_SECRET };
 const DISCORD = { 'x-discord-bot-secret': SECRETS.DISCORD_BOT_SECRET };
 const BOT = { 'x-bot-admin-secret': SECRETS.BOT_ADMIN_SECRET, 'x-bot-admin-actor': 'selftest' };
@@ -416,7 +416,7 @@ try {
   fs.writeFileSync(path.join(STORAGE, 'lua', `${appId}.lua`), 'addappid(1)');
   fs.writeFileSync(path.join(STORAGE, 'secret.txt'), 'x');
   assert.equal((await call('GET', `/storage/lua/${appId}.lua`)).status, 401); ok('no token, no file');
-  assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { 'x-hwid': 'hw-c' } })).text, 'addappid(1)'); ok('bearer + device serves the file');
+  assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { 'x-hwid': 'hw-c' } })).text.split('\n')[1], 'addappid(1)'); ok('bearer + device serves the watermarked file');
   assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: free, headers: { 'x-hwid': 'other' } })).status, 403); ok('wrong device refused');
   const un = (await reg('apitest-u@selftest.local', 'pass12345', 'hw-u')).body.token;
   assert.equal((await call('GET', `/storage/lua/${appId}.lua`, { token: un, headers: { 'x-hwid': 'hw-u' } })).status, 403); ok('an unverified account gets no activation');
@@ -445,7 +445,7 @@ try {
   assert.equal((await call('GET', direct, { token: free, headers: dev })).status, 403); ok('exclusive/ stays closed even for MAX (only /Online/ maps to it)');
   const dt = (await call('POST', '/api/download-token', { token: free, body: { appId }, headers: { 'x-hwid': 'hw-c' } })).body.dt;
   assert.ok(dt); ok('download token');
-  assert.equal((await call('GET', `/storage/lua/${appId}.lua?dt=${dt}`)).text, 'addappid(1)'); ok('token serves the file once');
+  assert.equal((await call('GET', `/storage/lua/${appId}.lua?dt=${dt}`)).text.split('\n')[1], 'addappid(1)'); ok('token serves the file once');
   assert.equal((await call('GET', `/storage/lua/${appId}.lua?dt=${dt}`)).status, 401); ok('token is single-use');
   assert.equal((await call('POST', '/api/download-token', { token: free, body: { appId: 'abc' }, headers: { 'x-hwid': 'hw-c' } })).status, 400); ok('bad appId');
   fs.mkdirSync(path.join(STORAGE, 'Online', appId, 'sub'), { recursive: true });
